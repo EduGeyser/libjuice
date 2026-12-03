@@ -78,10 +78,23 @@ JUICE_EXPORT int juice_add_remote_candidate(juice_agent_t *agent, const char *sd
 }
 
 JUICE_EXPORT int juice_add_turn_server(juice_agent_t *agent, const juice_turn_server_t *turn_server) {
-	if (!agent || !turn_server)
+	return juice_add_turn_server_with_transport(agent, turn_server, JUICE_TURN_TRANSPORT_UDP);
+}
+
+JUICE_EXPORT int juice_add_turn_server_with_transport(juice_agent_t *agent,
+                                                      const juice_turn_server_t *turn_server,
+                                                      juice_turn_transport_t transport) {
+	if (!agent || !turn_server || !turn_server->host || !turn_server->username ||
+	    !turn_server->password || transport < JUICE_TURN_TRANSPORT_UDP ||
+	    transport > JUICE_TURN_TRANSPORT_TLS)
 		return JUICE_ERR_INVALID;
 
-	if (agent_add_turn_server(agent, turn_server) < 0)
+#if !JUICE_ENABLE_TURN_TLS
+	if (transport == JUICE_TURN_TRANSPORT_TLS)
+		return JUICE_ERR_NOT_AVAIL;
+#endif
+
+	if (agent_add_turn_server(agent, turn_server, transport) < 0)
 		return JUICE_ERR_FAILED;
 
 	return JUICE_ERR_SUCCESS;
@@ -117,6 +130,15 @@ JUICE_EXPORT int juice_send_diffserv(juice_agent_t *agent, const char *data, siz
 
 JUICE_EXPORT juice_state_t juice_get_state(juice_agent_t *agent) { return agent_get_state(agent); }
 
+JUICE_EXPORT int juice_set_candidate_addresses(juice_agent_t *agent, bool disable_ipv6,
+                                              const char *const *addresses, size_t count) {
+	return agent ? agent_set_candidate_addresses(agent, disable_ipv6, addresses, count) : JUICE_ERR_INVALID;
+}
+
+JUICE_EXPORT int juice_get_selected_rtt(juice_agent_t *agent) {
+	return agent ? agent_get_selected_rtt(agent) : JUICE_ERR_INVALID;
+}
+
 JUICE_EXPORT int juice_get_selected_candidates(juice_agent_t *agent, char *local, size_t local_size,
                                                char *remote, size_t remote_size) {
 	if (!agent || (!local && local_size) || (!remote && remote_size))
@@ -126,8 +148,12 @@ JUICE_EXPORT int juice_get_selected_candidates(juice_agent_t *agent, char *local
 	if (agent_get_selected_candidate_pair(agent, &local_cand, &remote_cand))
 		return JUICE_ERR_NOT_AVAIL;
 
-	if (local_size && ice_generate_candidate_sdp(&local_cand, local, local_size) < 0)
-		return JUICE_ERR_FAILED;
+	if (local_size) {
+		if (!local_cand.resolved.len)
+			*local = '\0';
+		else if (ice_generate_candidate_sdp(&local_cand, local, local_size) < 0)
+			return JUICE_ERR_FAILED;
+	}
 
 	if (remote_size && ice_generate_candidate_sdp(&remote_cand, remote, remote_size) < 0)
 		return JUICE_ERR_FAILED;
@@ -144,8 +170,12 @@ JUICE_EXPORT int juice_get_selected_addresses(juice_agent_t *agent, char *local,
 	if (agent_get_selected_candidate_pair(agent, &local_cand, &remote_cand))
 		return JUICE_ERR_NOT_AVAIL;
 
-	if (local_size && addr_record_to_string(&local_cand.resolved, local, local_size) < 0)
-		return JUICE_ERR_FAILED;
+	if (local_size) {
+		if (!local_cand.resolved.len)
+			return JUICE_ERR_NOT_AVAIL;
+		if (addr_record_to_string(&local_cand.resolved, local, local_size) < 0)
+			return JUICE_ERR_FAILED;
+	}
 
 	if (remote_size && addr_record_to_string(&remote_cand.resolved, remote, remote_size) < 0)
 		return JUICE_ERR_FAILED;

@@ -112,6 +112,7 @@ static socket_t create_socket_for_addrinfo(const udp_socket_config_t *config,
 			return sock;
 		}
 
+		if (config->bind_error) *config->bind_error = sockerrno;
 		JLOG_WARN("UDP socket binding failed on port %hu, errno=%d", port, sockerrno);
 
 	} else {

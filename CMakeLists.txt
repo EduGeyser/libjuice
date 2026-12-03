@@ -6,6 +6,7 @@ set(PROJECT_DESCRIPTION "UDP Interactive Connectivity Establishment (ICE) librar
 
 option(BUILD_SHARED_LIBS "Build shared libraries" ON)
 option(USE_NETTLE "Use Nettle for hash functions" OFF)
+option(JUICE_ENABLE_TURN_TLS "Enable verified TURN over TLS with OpenSSL" OFF)
 option(NO_SERVER "Disable server support" OFF)
 option(NO_TESTS "Disable tests build" OFF)
 option(WARNINGS_AS_ERRORS "Treat warnings as errors" OFF)
@@ -57,6 +58,8 @@ set(LIBJUICE_SOURCES
 	${CMAKE_CURRENT_SOURCE_DIR}/src/timestamp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/src/tcp.c
 	${CMAKE_CURRENT_SOURCE_DIR}/src/turn.c
+	${CMAKE_CURRENT_SOURCE_DIR}/src/turn_connection.c
+	${CMAKE_CURRENT_SOURCE_DIR}/src/turn_poll.c
 	${CMAKE_CURRENT_SOURCE_DIR}/src/udp.c
 )
 source_group("Source Files" FILES "${LIBJUICE_SOURCES}")
@@ -138,6 +141,19 @@ if (USE_NETTLE)
 else()
     target_compile_definitions(juice PRIVATE USE_NETTLE=0)
     target_compile_definitions(juice-static PRIVATE USE_NETTLE=0)
+endif()
+
+if(JUICE_ENABLE_TURN_TLS)
+	if(NOT TARGET OpenSSL::SSL)
+		find_package(OpenSSL 1.1.1 REQUIRED)
+	endif()
+	foreach(target IN ITEMS juice juice-static)
+		target_compile_definitions(${target} PRIVATE JUICE_ENABLE_TURN_TLS=1)
+		target_link_libraries(${target} PRIVATE OpenSSL::SSL)
+		if(WIN32)
+			target_link_libraries(${target} PRIVATE crypt32)
+		endif()
+	endforeach()
 endif()
 
 if (NO_SERVER)
@@ -252,8 +268,13 @@ if(NOT NO_TESTS)
 
 	target_link_libraries(juice-tests juice-static Threads::Threads)
 
+	add_executable(juice-turn-relay-test EXCLUDE_FROM_ALL test/integration/turn.c src/timestamp.c)
+	target_include_directories(juice-turn-relay-test PRIVATE src include/juice)
+	target_link_libraries(juice-turn-relay-test PRIVATE juice Threads::Threads)
+
 	if(WIN32)
 		target_link_libraries(juice-tests ws2_32)
+		target_link_libraries(juice-turn-relay-test PRIVATE ws2_32)
 	endif()
 endif()
 
@@ -295,6 +316,10 @@ if(PENDING_MUX_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_include_directories(mux-proxy-capacity-test PRIVATE src include include/juice)
     target_compile_definitions(mux-proxy-capacity-test PRIVATE JUICE_STATIC MAX_FLOWS=4)
     target_link_libraries(mux-proxy-capacity-test PRIVATE Threads::Threads)
+    if(JUICE_ENABLE_TURN_TLS)
+        target_compile_definitions(mux-proxy-capacity-test PRIVATE JUICE_ENABLE_TURN_TLS=1)
+        target_link_libraries(mux-proxy-capacity-test PRIVATE OpenSSL::SSL)
+    endif()
     target_compile_options(mux-proxy-capacity-test PRIVATE -UNDEBUG)
     add_test(NAME mux-proxy-capacity COMMAND mux-proxy-capacity-test)
     set_tests_properties(mux-proxy-capacity PROPERTIES TIMEOUT 15)

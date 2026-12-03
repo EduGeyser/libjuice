@@ -97,6 +97,32 @@ The option `USE_NETTLE` allows to use the Nettle library instead of the internal
 $ make USE_NETTLE=1
 ```
 
+### TURN transports
+
+`juice_add_turn_server_with_transport` selects UDP, TCP, or TLS for the
+connection to the TURN server. In each case the server allocates a UDP relay.
+Mux peers share their direct ICE sockets, while each TURN allocation has its
+own socket. A mux configured for PROXY-only egress continues to block direct
+TURN connections.
+
+Configure CMake with `-DJUICE_ENABLE_TURN_TLS=ON` to link OpenSSL and enable
+TURN over TLS. The client verifies the server certificate chain and the
+hostname or IP address in the TURN configuration. It uses OpenSSL's default
+trust paths and the platform's usual certificate bundle or Windows root
+store. Set `SSL_CERT_FILE` or `SSL_CERT_DIR` to provide custom trust paths.
+An unsuccessful handshake produces no relay candidate.
+
+Build `juice-turn-relay-test` to run the integration test against a local TURN
+server. The fixture uses an IPv4 relay with username `juice`, password
+`relay-test`, and permission for loopback peers. For a local certificate, set
+`SSL_CERT_FILE` to the CA certificate and pass the certificate's hostname.
+
+```sh
+cmake --build build --target juice-turn-relay-test
+build/juice-turn-relay-test tcp 127.0.0.1 3478 mux accept 2
+SSL_CERT_FILE=/path/to/ca.pem build/juice-turn-relay-test tls localhost 5349 mux accept 2
+```
+
 ## Example
 
 See [test/connectivity.c](https://github.com/paullouisageneau/libjuice/blob/master/test/connectivity.c) for a complete local connection example.

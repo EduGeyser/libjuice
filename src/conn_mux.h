@@ -24,10 +24,14 @@ int conn_mux_init(juice_agent_t *agent, conn_registry_t *registry, udp_socket_co
 void conn_mux_cleanup(juice_agent_t *agent);
 void conn_mux_lock(juice_agent_t *agent);
 void conn_mux_unlock(juice_agent_t *agent);
+bool conn_mux_has_proxy(const juice_agent_t *agent);
 int conn_mux_interrupt_registry(conn_registry_t *registry);
 int conn_mux_interrupt(juice_agent_t *agent);
 int conn_mux_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
                         int ds);
+int conn_mux_send_from(juice_agent_t *agent, socket_t source, const addr_record_t *dst,
+                       const char *data, size_t size, int ds);
+socket_t conn_mux_check_socket(juice_agent_t *agent, const addr_record_t *dst, socket_t previous);
 int conn_mux_get_addrs(juice_agent_t *agent, addr_record_t *records, size_t size);
 int conn_mux_listen(conn_registry_t *registry, juice_cb_mux_incoming_t cb, void *user_ptr);
 int conn_mux_listen_pending(conn_registry_t *registry, const juice_mux_pending_config_t *config,
@@ -38,6 +42,11 @@ void conn_mux_finish_stop_pending(conn_registry_t *registry);
 int conn_mux_verify_request(conn_registry_t *registry, uint64_t id, const char *password);
 int conn_mux_attach_request(conn_registry_t *registry, uint64_t id, juice_agent_t *agent);
 int conn_mux_reject_request(conn_registry_t *registry, uint64_t id);
+int conn_mux_bind_endpoint(conn_registry_t *registry, const char *address,
+                           char *reason, size_t reason_size);
+int conn_mux_configure_endpoint(conn_registry_t *registry, unsigned int max_pending,
+                                uint64_t timeout_ms, bool hold_unknown);
+bool conn_mux_get_local_address(juice_agent_t *agent, socket_t socket, addr_record_t *local);
 void conn_mux_get_stats(conn_registry_t *registry, juice_mux_stats_t *stats);
 int conn_mux_set_admission(conn_registry_t *registry, const juice_mux_admission_t *admission);
 int conn_mux_set_proxy_protocol(conn_registry_t *registry, const char *const *proxies,

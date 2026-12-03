@@ -49,6 +49,7 @@ extern "C" {
 #define JUICE_MAX_ADDRESS_STRING_LEN 64
 #define JUICE_MAX_CANDIDATE_SDP_STRING_LEN 256
 #define JUICE_MAX_SDP_STRING_LEN 4096
+#define JUICE_MAX_TURN_SERVERS_COUNT 3
 
 typedef struct juice_agent juice_agent_t;
 
@@ -107,11 +108,13 @@ typedef void (*juice_cb_mux_incoming_t)(const juice_mux_binding_request_t *info,
 typedef struct juice_mux_pending_request {
 	uint64_t request_id;
 	juice_mux_binding_request_t binding;
+	const char *local_address; // Numeric address that received the request, when shared
 } juice_mux_pending_request_t;
 
 typedef struct juice_mux_pending_config {
 	unsigned int max_pending; // 0 selects 256; maximum 4096
-	unsigned int timeout_ms;  // 0 selects 5000; maximum 30000
+	unsigned int timeout_ms;  // 0 selects 5000; maximum 30000 for legacy listeners
+	bool shared_endpoint; // Open a logical endpoint. Bind individual addresses separately.
 } juice_mux_pending_config_t;
 
 typedef struct juice_mux_admission_key {
@@ -144,6 +147,9 @@ typedef struct juice_mux_stats {
 	unsigned int pending;
 	uint64_t notifications;
 	uint64_t duplicates;
+	uint64_t bytes_received, sent, bytes_sent;
+	uint64_t unroutable, unauthenticated, pending_dropped, replayed, expired;
+	uint64_t application_rejected, relay_dropped, relay_filtered;
 } juice_mux_stats_t;
 
 
@@ -191,10 +197,10 @@ typedef struct juice_config {
 	 * instead and can never be the target of juice_mux_attach_request.
 	 */
 	bool mux_direct;
-
 	/** Optional. Called each time ICE selects another candidate pair, including when the
-	 * controlling agent nominates a new one after the connection is up, from the thread that
-	 * runs the agent. juice_get_selected_candidates reports the same pair from then on.
+	 * controlling agent nominates a new one after the connection is up, or when the local
+	 * candidate on a shared endpoint changes. The callback runs on the agent's thread.
+	 * juice_get_selected_candidates reports the same pair from then on.
 	 */
 	juice_cb_selected_pair_changed_t cb_selected_pair_changed;
 
@@ -225,10 +231,30 @@ JUICE_EXPORT int juice_get_local_description(juice_agent_t *agent, char *buffer,
 JUICE_EXPORT int juice_set_remote_description(juice_agent_t *agent, const char *sdp);
 JUICE_EXPORT int juice_add_remote_candidate(juice_agent_t *agent, const char *sdp);
 JUICE_EXPORT int juice_add_turn_server(juice_agent_t *agent, const juice_turn_server_t *turn_server);
+
+typedef enum juice_turn_transport {
+	JUICE_TURN_TRANSPORT_UDP = 0,
+	JUICE_TURN_TRANSPORT_TCP,
+	JUICE_TURN_TRANSPORT_TLS,
+} juice_turn_transport_t;
+
+/** Select the transport between the ICE agent and TURN server. The server
+ * still allocates a UDP relay. Mux agents use dedicated TURN sockets so
+ * their allocations are independent of the shared ICE UDP socket. The
+ * proxy-only mux policy applies to those sockets. Use before gathering.
+ * TLS requires JUICE_ENABLE_TURN_TLS and verifies the configured hostname
+ * or IP address. */
+JUICE_EXPORT int juice_add_turn_server_with_transport(juice_agent_t *agent,
+                                                      const juice_turn_server_t *turn_server,
+                                                      juice_turn_transport_t transport);
 JUICE_EXPORT int juice_set_remote_gathering_done(juice_agent_t *agent);
 JUICE_EXPORT int juice_send(juice_agent_t *agent, const char *data, size_t size);
 JUICE_EXPORT int juice_send_diffserv(juice_agent_t *agent, const char *data, size_t size, int ds);
 JUICE_EXPORT juice_state_t juice_get_state(juice_agent_t *agent);
+JUICE_EXPORT int juice_set_candidate_addresses(juice_agent_t *agent, bool disable_ipv6,
+                                              const char *const *addresses, size_t count);
+// Most recent unambiguous authenticated check RTT for the selected pair, in milliseconds.
+JUICE_EXPORT int juice_get_selected_rtt(juice_agent_t *agent);
 JUICE_EXPORT int juice_get_selected_candidates(juice_agent_t *agent, char *local, size_t local_size,
                                                char *remote, size_t remote_size);
 JUICE_EXPORT int juice_get_selected_addresses(juice_agent_t *agent, char *local, size_t local_size,
@@ -256,6 +282,11 @@ JUICE_EXPORT int juice_mux_attach_request(const char *bind_address, int local_po
 	uint64_t request_id, juice_agent_t *agent);
 JUICE_EXPORT int juice_mux_reject_request(const char *bind_address, int local_port,
 	uint64_t request_id);
+/** Bind one local address of a shared endpoint, or return the bind failure's reason. */
+JUICE_EXPORT int juice_mux_bind_endpoint(int local_port, const char *address,
+                                       char *reason, size_t reason_size);
+JUICE_EXPORT int juice_mux_configure_endpoint(int local_port, unsigned int max_pending,
+                                            uint64_t timeout_ms, bool hold_unknown);
 JUICE_EXPORT int juice_mux_get_stats(const char *bind_address, int local_port,
                                     juice_mux_stats_t *stats);
 /** Hold only requests whose integrity already verifies, with the password of a registered

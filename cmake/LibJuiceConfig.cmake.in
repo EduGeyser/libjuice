@@ -1,4 +1,12 @@
 @PACKAGE_INIT@
 
+if(NOT @BUILD_SHARED_LIBS@)
+    include(CMakeFindDependencyMacro)
+    find_dependency(Threads)
+    if(@JUICE_ENABLE_TURN_TLS@)
+        find_dependency(OpenSSL 1.1.1)
+    endif()
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/LibJuiceTargets.cmake")
 

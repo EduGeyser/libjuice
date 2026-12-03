@@ -11,6 +11,7 @@
 #include "log.h"
 #include "socket.h"
 #include "thread.h"
+#include "turn_poll.h"
 #include "udp.h"
 
 #include <assert.h>
@@ -30,8 +31,8 @@ typedef struct conn_impl {
 } conn_impl_t;
 
 int conn_thread_run(juice_agent_t *agent);
-int conn_thread_prepare(juice_agent_t *agent, struct pollfd *pfd, timestamp_t *next_timestamp);
-int conn_thread_process(juice_agent_t *agent, struct pollfd *pfd);
+int conn_thread_prepare(juice_agent_t *agent, turn_poll_set_t *set, timestamp_t *next_timestamp);
+int conn_thread_process(juice_agent_t *agent, turn_poll_set_t *set);
 int conn_thread_recv(socket_t sock, char *buffer, size_t size, addr_record_t *src);
 
 static thread_return_t THREAD_CALL conn_thread_entry(void *arg) {
@@ -41,7 +42,7 @@ static thread_return_t THREAD_CALL conn_thread_entry(void *arg) {
 	return (thread_return_t)0;
 }
 
-int conn_thread_prepare(juice_agent_t *agent, struct pollfd *pfd, timestamp_t *next_timestamp) {
+int conn_thread_prepare(juice_agent_t *agent, turn_poll_set_t *set, timestamp_t *next_timestamp) {
 	conn_impl_t *conn_impl = agent->conn_impl;
 	mutex_lock(&conn_impl->mutex);
 	if (conn_impl->stopped) {
@@ -49,16 +50,24 @@ int conn_thread_prepare(juice_agent_t *agent, struct pollfd *pfd, timestamp_t *n
 		return 0;
 	}
 
-	pfd->fd = conn_impl->sock;
-	pfd->events = POLLIN;
-
 	*next_timestamp = conn_impl->next_timestamp;
+	if (!turn_poll_set_prepare(set, 1) || !turn_poll_set_add(set, agent, 0, next_timestamp)) {
+		mutex_unlock(&conn_impl->mutex);
+		return -1;
+	}
+	set->pfds[0].fd = conn_impl->sock;
+	set->pfds[0].events = POLLIN;
 
 	mutex_unlock(&conn_impl->mutex);
 	return 1;
 }
 
-int conn_thread_process(juice_agent_t *agent, struct pollfd *pfd) {
+static void conn_thread_turn_updated(juice_agent_t *agent) {
+	conn_impl_t *conn_impl = agent->conn_impl;
+	conn_impl->next_timestamp = current_timestamp();
+}
+
+int conn_thread_process(juice_agent_t *agent, turn_poll_set_t *set) {
 	conn_impl_t *conn_impl = agent->conn_impl;
 	mutex_lock(&conn_impl->mutex);
 	if (conn_impl->stopped) {
@@ -66,6 +75,8 @@ int conn_thread_process(juice_agent_t *agent, struct pollfd *pfd) {
 		return -1;
 	}
 
+	turn_poll_set_process(set, NULL, agent, conn_thread_turn_updated);
+	struct pollfd *pfd = set->pfds;
 	if (pfd->revents & POLLNVAL || pfd->revents & POLLERR) {
 		JLOG_ERROR("Error when polling socket");
 		agent_conn_fail(agent);
@@ -130,15 +141,15 @@ int conn_thread_recv(socket_t sock, char *buffer, size_t size, addr_record_t *sr
 }
 
 int conn_thread_run(juice_agent_t *agent) {
-	struct pollfd pfd[1];
+	turn_poll_set_t set = {0};
 	timestamp_t next_timestamp;
-	while (conn_thread_prepare(agent, pfd, &next_timestamp) > 0) {
+	while (conn_thread_prepare(agent, &set, &next_timestamp) > 0) {
 		timediff_t timediff = next_timestamp - current_timestamp();
 		if (timediff < 0)
 			timediff = 0;
 
 		JLOG_VERBOSE("Entering poll for %d ms", (int)timediff);
-		int ret = poll(pfd, 1, (int)timediff);
+		int ret = poll(set.pfds, set.size, (int)timediff);
 		JLOG_VERBOSE("Leaving poll");
 		if (ret < 0) {
 			if (sockerrno == SEINTR || sockerrno == SEAGAIN) {
@@ -150,11 +161,12 @@ int conn_thread_run(juice_agent_t *agent) {
 			}
 		}
 
-		if (conn_thread_process(agent, pfd) < 0)
+		if (conn_thread_process(agent, &set) < 0)
 			break;
 	}
 
 	JLOG_DEBUG("Leaving connection thread");
+	turn_poll_set_cleanup(&set);
 	return 0;
 }
 

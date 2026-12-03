@@ -14,12 +14,14 @@
 #include "socket.h"
 #include "stun.h"
 #include "thread.h"
+#include "turn_poll.h"
 #include "udp.h"
 
 #include <assert.h>
 #include <string.h>
+#include <stdio.h>
 
-#define BUFFER_SIZE 4096
+#define MAX_MUX_DATAGRAM_SIZE 4096
 #define INITIAL_MAP_SIZE 16
 #define MAX_PENDING_PACKET_SIZE 2048
 #define MAX_NOTIFICATIONS_PER_TICK 64
@@ -31,16 +33,16 @@
 #define ADMISSION_DIGEST_SIZE 24
 
 typedef struct admission_key {
-	char prefix[MAX_ADMISSION_PREFIX + 1];
-	size_t secret_size;
-	uint8_t secret[MAX_ADMISSION_SECRET];
+	char *prefix;
+	size_t prefix_size, secret_size;
+	uint8_t *secret;
 } admission_key_t;
 
 typedef struct admission {
 	size_t context_size;
-	uint8_t context[MAX_ADMISSION_CONTEXT];
+	uint8_t *input; // Context followed by space for the received ufrag
 	int keys_count;
-	admission_key_t keys[MAX_ADMISSION_KEYS];
+	admission_key_t keys[];
 } admission_t;
 
 typedef struct pending_request {
@@ -51,8 +53,9 @@ typedef struct pending_request {
 	struct pending_request *expiry_next, *expiry_previous;
 	struct pending_request *work_next, *work_previous;
 	uint64_t id;
-	timestamp_t deadline;
+	timestamp_t received_at, deadline;
 	addr_record_t src;
+	socket_t socket;
 	// The PROXY protocol relay that brought it, which routes src once the request is attached
 	addr_record_t relay;
 	bool relayed;
@@ -79,7 +82,14 @@ typedef struct map_entry {
 	map_entry_type_t type;
 	juice_agent_t *agent;
 	addr_record_t record;
+	socket_t socket;
 } map_entry_t;
+
+typedef struct mux_socket {
+	socket_t socket;
+	addr_record_t local;
+	int send_ds;
+} mux_socket_t;
 
 typedef struct registry_impl {
 	int conn_mux_registries_index;
@@ -90,6 +100,9 @@ typedef struct registry_impl {
 	int sock_family;
 	mutex_t send_mutex;
 	int send_ds;
+	bool shared, shared_open, hold_unknown;
+	mux_socket_t *sockets;
+	nfds_t sockets_count;
 	map_entry_t *map;
 	int map_size;
 	int map_count;
@@ -100,7 +113,7 @@ typedef struct registry_impl {
 	bool pending_closing;
 	mutex_t callback_mutex;
 	unsigned int max_pending;
-	unsigned int pending_timeout_ms;
+	uint64_t pending_timeout_ms;
 	unsigned int pending_count;
 	unsigned int pending_bucket_count;
 	pending_request_t **pending_buckets;
@@ -115,6 +128,9 @@ typedef struct registry_impl {
 	uint64_t rejected;
 	uint64_t notifications;
 	uint64_t duplicates;
+	uint64_t bytes_received, sent, bytes_sent;
+	uint64_t unroutable, unauthenticated, pending_dropped, replayed, expired;
+	uint64_t application_rejected, relay_dropped, relay_filtered;
 	void *mux_incoming_user_ptr;
 	// Swapped under both the registry lock and send_mutex. Sends route through it under send_mutex
 	mux_proxy_t *proxy;
@@ -124,6 +140,7 @@ typedef struct conn_impl {
 	conn_registry_t *registry;
 	timestamp_t next_timestamp;
 	bool finished;
+	bool replay_checked;
 	int mapped; // source addresses mapped to the agent
 } conn_impl_t;
 
@@ -199,7 +216,7 @@ static bool is_ready(const juice_agent_t *agent) {
 static map_entry_t *find_map_entry(registry_impl_t *impl, const addr_record_t *record,
                                    bool allow_deleted);
 static int insert_map_entry(registry_impl_t *impl, const addr_record_t *record,
-                            juice_agent_t *agent);
+                            juice_agent_t *agent, socket_t socket);
 static int remove_map_entries(registry_impl_t *impl, juice_agent_t *agent);
 static int grow_map(registry_impl_t *impl, int new_size);
 
@@ -224,13 +241,13 @@ static map_entry_t *find_map_entry(registry_impl_t *impl, const addr_record_t *r
 }
 
 static int insert_map_entry(registry_impl_t *impl, const addr_record_t *record,
-                            juice_agent_t *agent) {
+                            juice_agent_t *agent, socket_t socket) {
 
 	map_entry_t *entry = find_map_entry(impl, record, true); // allow deleted
 	if (!entry || (entry->type != MAP_ENTRY_TYPE_FULL && impl->map_count * 2 >= impl->map_size)) {
 		if (grow_map(impl, impl->map_size * 2) != 0)
 			return -1;
-		return insert_map_entry(impl, record, agent);
+		return insert_map_entry(impl, record, agent, socket);
 	}
 
 	if (entry->type != MAP_ENTRY_TYPE_FULL)
@@ -239,6 +256,7 @@ static int insert_map_entry(registry_impl_t *impl, const addr_record_t *record,
 	entry->type = MAP_ENTRY_TYPE_FULL;
 	entry->agent = agent;
 	entry->record = *record;
+	entry->socket = socket;
 
 	JLOG_VERBOSE("Added map entry, count=%d", impl->map_count);
 	return 0;
@@ -283,16 +301,20 @@ static int grow_map(registry_impl_t *impl, int new_size) {
 	for (int i = 0; i < old_size; ++i) {
 		map_entry_t *old_entry = old_map + i;
 		if (old_entry->type == MAP_ENTRY_TYPE_FULL)
-			insert_map_entry(impl, &old_entry->record, old_entry->agent);
+			insert_map_entry(impl, &old_entry->record, old_entry->agent, old_entry->socket);
 	}
 
 	free(old_map);
 	return 0;
 }
 
-int conn_mux_prepare(conn_registry_t *registry, struct pollfd *pfd, timestamp_t *next_timestamp);
-int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd);
-int conn_mux_recv(conn_registry_t *registry, char *buffer, size_t size, addr_record_t *src);
+int conn_mux_prepare(conn_registry_t *registry, turn_poll_set_t *set, timestamp_t *next_timestamp);
+int conn_mux_process(conn_registry_t *registry, turn_poll_set_t *set);
+static int conn_mux_recv(socket_t socket, char *buffer, size_t size, addr_record_t *src);
+static nfds_t conn_mux_udp_pollfds(conn_registry_t *registry, struct pollfd *pfd, nfds_t size);
+static void conn_mux_process_pending(conn_registry_t *registry, timestamp_t now);
+static int conn_mux_process_udp(conn_registry_t *registry, struct pollfd *pfd,
+                                nfds_t udp_count, timestamp_t now);
 void conn_mux_fail(conn_registry_t *registry);
 int conn_mux_run(conn_registry_t *registry);
 
@@ -321,7 +343,11 @@ int conn_mux_registry_init(conn_registry_t *registry, udp_socket_config_t *confi
 	registry_impl->map_size = INITIAL_MAP_SIZE;
 	registry_impl->map_count = 0;
 
-	registry_impl->sock = udp_create_socket(config);
+	registry_impl->shared = config->shared_endpoint;
+	registry_impl->shared_open = config->shared_endpoint;
+	// A separately bound wake socket leaves application addresses lazy.
+	udp_socket_config_t wake_config = {.bind_address = "127.0.0.1"};
+	registry_impl->sock = udp_create_socket(config->shared_endpoint ? &wake_config : config);
 	if (registry_impl->sock == INVALID_SOCKET) {
 		JLOG_FATAL("UDP socket creation failed");
 		free(registry_impl->map);
@@ -330,7 +356,7 @@ int conn_mux_registry_init(conn_registry_t *registry, udp_socket_config_t *confi
 	}
 	registry_impl->sock_family = udp_get_family(registry_impl->sock);
 
-	registry_impl->port = udp_get_port(registry_impl->sock);
+	registry_impl->port = config->shared_endpoint ? config->port_begin : udp_get_port(registry_impl->sock);
 
 	mutex_init(&registry_impl->send_mutex, 0);
 	mutex_init(&registry_impl->callback_mutex, 0);
@@ -426,9 +452,10 @@ static void clear_pending(registry_impl_t *impl) {
 }
 
 static void expire_pending(registry_impl_t *impl, timestamp_t now) {
-	// All unaccepted requests use the same timeout and duplicates never extend it.
+	// Deadlines follow arrival order, including after a timeout change.
 	while (impl->expiry_head && impl->expiry_head->deadline <= now) {
 		++impl->rejected;
+		++impl->expired;
 		remove_pending(impl, impl->expiry_head);
 	}
 }
@@ -446,10 +473,21 @@ static void wipe(void *data, size_t size) {
 	while (size--) *bytes++ = 0;
 }
 
+static void free_admission(admission_t *admission) {
+	if (!admission) return;
+	for (int i = 0; i < admission->keys_count; ++i) {
+		admission_key_t *key = &admission->keys[i];
+		free(key->prefix);
+		if (key->secret) wipe(key->secret, key->secret_size);
+		free(key->secret);
+	}
+	if (admission->input) wipe(admission->input, admission->context_size + 256);
+	free(admission->input);
+	free(admission);
+}
+
 static void destroy_admission(registry_impl_t *impl) {
-	if (!impl->admission) return;
-	wipe(impl->admission, sizeof(*impl->admission));
-	free(impl->admission);
+	free_admission(impl->admission);
 	impl->admission = NULL;
 }
 
@@ -457,23 +495,24 @@ static bool admission_verifies(conn_registry_t *registry, char *data, size_t siz
                                const stun_message_t *msg, const char *local) {
 	const admission_t *admission = ((registry_impl_t *)registry->impl)->admission;
 	if (!admission) return true;
-	for (int i = 0; i < registry->agents_size; ++i) {
-		juice_agent_t *agent = registry->agents[i];
-		if (is_ready(agent) && *agent->local.ice_pwd != '\0' &&
-		    strcmp(local, agent->local.ice_ufrag) == 0 &&
-		    stun_check_integrity(data, size, msg, agent->local.ice_pwd))
-			return true;
+	if (!((registry_impl_t *)registry->impl)->shared) {
+		for (int i = 0; i < registry->agents_size; ++i) {
+			juice_agent_t *agent = registry->agents[i];
+			if (is_ready(agent) && *agent->local.ice_pwd != '\0' &&
+			    strcmp(local, agent->local.ice_ufrag) == 0 &&
+			    stun_check_integrity(data, size, msg, agent->local.ice_pwd))
+				return true;
+		}
 	}
 	size_t local_size = strlen(local);
+	memcpy(admission->input + admission->context_size, local, local_size);
 	for (int i = 0; i < admission->keys_count; ++i) {
 		const admission_key_t *key = &admission->keys[i];
-		if (strncmp(local, key->prefix, strlen(key->prefix)) != 0) continue;
-		uint8_t input[MAX_ADMISSION_CONTEXT + 256];
-		memcpy(input, admission->context, admission->context_size);
-		memcpy(input + admission->context_size, local, local_size);
+		if (key->prefix_size > local_size || memcmp(local, key->prefix, key->prefix_size) != 0)
+			continue;
 		uint8_t digest[HMAC_SHA256_SIZE];
-		hmac_sha256(input, admission->context_size + local_size, key->secret, key->secret_size,
-		            digest);
+		hmac_sha256(admission->input, admission->context_size + local_size,
+		            key->secret, key->secret_size, digest);
 		char password[ADMISSION_DIGEST_SIZE / 3 * 4 + 1];
 		bool verified = BASE64_ENCODE(digest, ADMISSION_DIGEST_SIZE, password, sizeof(password)) > 0 &&
 		                stun_check_integrity(data, size, msg, password);
@@ -486,9 +525,15 @@ static bool admission_verifies(conn_registry_t *registry, char *data, size_t siz
 
 static void defer_request(conn_registry_t *registry, const addr_record_t *src,
                           const addr_record_t *relay, const char *local, const char *remote,
-                          char *data, size_t size, const stun_message_t *msg) {
+                          char *data, size_t size, const stun_message_t *msg, socket_t socket) {
 	registry_impl_t *impl = registry->impl;
-	if (!impl->cb_mux_pending || size > MAX_PENDING_PACKET_SIZE) {
+	if (!impl->cb_mux_pending || !impl->hold_unknown) {
+		++impl->unauthenticated;
+		++impl->rejected;
+		return;
+	}
+	if (size > MAX_PENDING_PACKET_SIZE) {
+		++impl->pending_dropped;
 		++impl->rejected;
 		return;
 	}
@@ -503,9 +548,18 @@ static void defer_request(conn_registry_t *registry, const addr_record_t *src,
 		}
 	}
 	// A relay that could not route src on attach is refused now, before anyone is notified
-	if (impl->pending_count >= impl->max_pending ||
-	    (relay && !mux_proxy_admits(impl->proxy, relay, src)) ||
-	    !admission_verifies(registry, data, size, msg, local)) {
+	if (!admission_verifies(registry, data, size, msg, local)) {
+		++impl->unauthenticated;
+		++impl->rejected;
+		return;
+	}
+	if (impl->pending_count >= impl->max_pending) {
+		++impl->pending_dropped;
+		++impl->rejected;
+		return;
+	}
+	if (relay && !mux_proxy_admits(impl->proxy, relay, src)) {
+		++impl->relay_dropped;
 		++impl->rejected;
 		return;
 	}
@@ -517,11 +571,14 @@ static void defer_request(conn_registry_t *registry, const addr_record_t *src,
 	mutex_unlock(&request_id_mutex);
 	if (!request->id) { free(request); ++impl->rejected; return; }
 	request->src = *src;
+	request->socket = socket;
 	if (relay) {
 		request->relay = *relay;
 		request->relayed = true;
 	}
-	request->deadline = current_timestamp() + impl->pending_timeout_ms;
+	request->received_at = current_timestamp();
+	request->deadline = impl->pending_timeout_ms > (uint64_t)(INT64_MAX - request->received_at)
+	    ? INT64_MAX : request->received_at + (timestamp_t)impl->pending_timeout_ms;
 	strcpy(request->local_ufrag, local);
 	strcpy(request->remote_ufrag, remote);
 	request->size = size;
@@ -568,8 +625,16 @@ static void dispatch_pending(conn_registry_t *registry) {
 		}
 		strcpy(local, request->local_ufrag);
 		strcpy(remote, request->remote_ufrag);
+		char local_host[ADDR_MAX_NUMERICHOST_LEN];
+		addr_record_t local_address;
+		const char *destination = NULL;
+		if (impl->shared && udp_get_bound_addr(request->socket, &local_address) == 0 &&
+		    getnameinfo((const struct sockaddr *)&local_address.addr, local_address.len,
+		                local_host, sizeof(local_host), NULL, 0, NI_NUMERICHOST) == 0)
+			destination = local_host;
 		juice_mux_pending_request_t info = {request->id,
-			{local, remote, host, addr_get_port((const struct sockaddr *)&request->src.addr)}};
+			{local, remote, host, addr_get_port((const struct sockaddr *)&request->src.addr)},
+			destination};
 		void *user_ptr = impl->mux_pending_user_ptr;
 		remove_work(&impl->notify_head, &impl->notify_tail, request);
 		request->notified = true;
@@ -609,19 +674,23 @@ void conn_mux_registry_cleanup(conn_registry_t *registry) {
 	mutex_destroy(&registry_impl->callback_mutex);
 	mutex_destroy(&registry_impl->send_mutex);
 	closesocket(registry_impl->sock);
+	free(registry_impl->sockets);
 	free(registry_impl->map);
 	free(registry->impl);
 	registry->impl = NULL;
 }
 
-int conn_mux_prepare(conn_registry_t *registry, struct pollfd *pfd, timestamp_t *next_timestamp) {
+int conn_mux_prepare(conn_registry_t *registry, turn_poll_set_t *set, timestamp_t *next_timestamp) {
 	timestamp_t now = current_timestamp();
 	*next_timestamp = now + 60000;
 
 	mutex_lock(&registry->mutex);
-	registry_impl_t *registry_impl = registry->impl;
-	pfd->fd = registry_impl->sock;
-	pfd->events = POLLIN;
+	nfds_t udp_count = conn_mux_udp_pollfds(registry, NULL, 0);
+	if (!turn_poll_set_prepare(set, udp_count)) {
+		mutex_unlock(&registry->mutex);
+		return -1;
+	}
+	conn_mux_udp_pollfds(registry, set->pfds, udp_count);
 
 	for (int i = 0; i < registry->agents_size; ++i) {
 		juice_agent_t *agent = registry->agents[i];
@@ -629,6 +698,10 @@ int conn_mux_prepare(conn_registry_t *registry, struct pollfd *pfd, timestamp_t 
 			conn_impl_t *conn_impl = agent->conn_impl;
 			if (*next_timestamp > conn_impl->next_timestamp)
 				*next_timestamp = conn_impl->next_timestamp;
+			if (!turn_poll_set_add(set, agent, i, next_timestamp)) {
+				mutex_unlock(&registry->mutex);
+				return -1;
+			}
 		}
 	}
 
@@ -655,30 +728,53 @@ static bool authenticates(juice_agent_t *agent, char *buf, size_t len) {
 // Maps src to the agent a datagram from it authenticated for, routed through the relay that
 // brought the datagram if any
 static bool map_source(conn_registry_t *registry, const addr_record_t *src,
-                       const addr_record_t *relay, juice_agent_t *agent, timestamp_t now) {
+                       const addr_record_t *relay, juice_agent_t *agent, timestamp_t now,
+                       socket_t socket) {
 	registry_impl_t *impl = registry->impl;
 	conn_impl_t *conn_impl = agent->conn_impl;
 	// An agent checks no more remote addresses than this, so further ones would serve nothing
 	if (conn_impl->mapped >= ICE_MAX_CANDIDATES_COUNT ||
-	    (relay && impl->proxy && mux_proxy_commit(impl->proxy, relay, src, now) != 0) ||
-	    insert_map_entry(impl, src, agent) != 0) {
+	    (relay && impl->proxy && mux_proxy_commit(impl->proxy, relay, src, now) != 0)) {
 		++impl->rejected;
+		++impl->unroutable;
+		return false;
+	}
+	mutex_lock(&impl->send_mutex);
+	int status = insert_map_entry(impl, src, agent, socket);
+	mutex_unlock(&impl->send_mutex);
+	if (status != 0) {
+		++impl->rejected;
+		++impl->unroutable;
 		return false;
 	}
 	++conn_impl->mapped;
 	return true;
 }
 
+static bool socket_allowed(registry_impl_t *impl, socket_t socket, const juice_agent_t *agent) {
+	if (!impl->shared) return true;
+	for (nfds_t i = 0; i < impl->sockets_count; ++i) {
+		mux_socket_t *local = impl->sockets + i;
+		if (local->socket == socket) return agent_candidate_address_allowed(agent, &local->local);
+	}
+	return false;
+}
+
 // relay is the PROXY protocol relay that brought the datagram, when it does not route src yet
 static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t len,
                                    const addr_record_t *src, const addr_record_t *relay,
-                                   timestamp_t now) {
+                                   timestamp_t now, socket_t socket) {
 	JLOG_VERBOSE("Looking up agent from address");
 
 	registry_impl_t *registry_impl = registry->impl;
 	map_entry_t *entry = find_map_entry(registry_impl, src, false);
 	juice_agent_t *agent = entry && entry->type == MAP_ENTRY_TYPE_FULL ? entry->agent : NULL;
 	if (agent) {
+		if (!socket_allowed(registry_impl, socket, agent)) {
+			++registry_impl->unroutable;
+			++registry_impl->rejected;
+			return NULL;
+		}
 		JLOG_DEBUG("Found agent from address");
 		// A relay new to the client routes it only once the client's own credentials sign a
 		// datagram it brought, such as a consent check. The datagram is passed on either way.
@@ -689,6 +785,7 @@ static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t 
 
 	if (!is_stun_datagram(buf, len)) {
 		++registry_impl->rejected;
+		++registry_impl->unroutable;
 		JLOG_DEBUG("Got non-STUN message from unknown source address");
 		return NULL;
 	}
@@ -728,22 +825,24 @@ static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t 
 			agent = registry->agents[i];
 			// Behind a pending listener only direct agents skip admission.
 			if (is_ready(agent) && (!registry_impl->pending_required || agent->config.mux_direct) &&
-			    strcmp(local_ufrag, agent->local.ice_ufrag) == 0) {
+			    strcmp(local_ufrag, agent->local.ice_ufrag) == 0 &&
+			    socket_allowed(registry_impl, socket, agent)) {
 				JLOG_DEBUG("Found agent from ICE ufrag");
 				ufrag_matched = true;
 				// A username match alone must never authorize the source address. Generated ufrags
 				// are short, so another agent may share this one: only the password tells them apart.
 				if (agent_verify_stun_binding(agent, buf, len, &msg) != 0)
 					continue;
-				return map_source(registry, src, relay, agent, now) ? agent : NULL;
+				return map_source(registry, src, relay, agent, now, socket) ? agent : NULL;
 			}
 		}
 		// Past a direct agent sharing the ufrag too, as a client of the listener may share it
 		if (registry_impl->pending_required) {
-			defer_request(registry, src, relay, local_ufrag, remote_ufrag, buf, len, &msg);
+			defer_request(registry, src, relay, local_ufrag, remote_ufrag, buf, len, &msg, socket);
 			return NULL;
 		}
 		if (ufrag_matched) {
+			++registry_impl->unauthenticated;
 			++registry_impl->rejected;
 			return NULL;
 		}
@@ -779,7 +878,8 @@ static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t 
 		for (int i = 0; i < registry->agents_size; ++i) {
 			agent = registry->agents[i];
 			if (is_ready(agent)) {
-				if (agent_find_entry_from_transaction_id(agent, msg.transaction_id)) {
+				if (socket_allowed(registry_impl, socket, agent) &&
+				    agent_find_entry_from_transaction_id(agent, msg.transaction_id)) {
 					JLOG_DEBUG("Found agent from transaction ID");
 					return agent;
 				}
@@ -792,14 +892,15 @@ static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t 
 
 static void process_datagram(conn_registry_t *registry, char *data, size_t size,
                              const addr_record_t *src, const addr_record_t *relay,
-                             timestamp_t now) {
-    juice_agent_t *agent = lookup_agent(registry, data, size, src, relay, now);
+                             timestamp_t now, socket_t socket) {
+    juice_agent_t *agent = lookup_agent(registry, data, size, src, relay, now, socket);
     if (!agent || !is_ready(agent)) {
         JLOG_DEBUG("Agent not found for incoming datagram, dropping");
         return;
     }
     conn_impl_t *conn_impl = agent->conn_impl;
-    if (agent_conn_recv(agent, data, size, src) != 0) {
+    registry_impl_t *impl = registry->impl;
+    if (agent_conn_recv_on(agent, data, size, src, impl->shared ? socket : INVALID_SOCKET) != 0) {
         JLOG_WARN("Agent receive failed");
         conn_impl->finished = true;
         return;
@@ -807,67 +908,22 @@ static void process_datagram(conn_registry_t *registry, char *data, size_t size,
     conn_impl->next_timestamp = current_timestamp();
 }
 
-int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd) {
+static void conn_mux_turn_updated(juice_agent_t *agent) {
+	conn_impl_t *conn_impl = agent->conn_impl;
+	conn_impl->next_timestamp = current_timestamp();
+}
+
+int conn_mux_process(conn_registry_t *registry, turn_poll_set_t *set) {
 	mutex_lock(&registry->mutex);
 
-	if (pfd->revents & POLLNVAL || pfd->revents & POLLERR) {
-		JLOG_ERROR("Error when polling socket");
+	timestamp_t now = current_timestamp();
+	conn_mux_process_pending(registry, now);
+	if (conn_mux_process_udp(registry, set->pfds, set->prefix, now) < 0) {
 		conn_mux_fail(registry);
 		mutex_unlock(&registry->mutex);
 		return -1;
 	}
-
-    registry_impl_t *impl = registry->impl;
-	timestamp_t now = current_timestamp();
-	expire_pending(impl, now);
-	while (impl->ready_head) {
-		pending_request_t *request = impl->ready_head;
-		juice_agent_t *agent = request->agent;
-		const addr_record_t *relay = request->relayed ? &request->relay : NULL;
-		if (is_ready(agent) && map_source(registry, &request->src, relay, agent, now)) {
-			conn_impl_t *connection = agent->conn_impl;
-			if (agent_conn_recv(agent, request->data, request->size, &request->src) != 0)
-				connection->finished = true;
-			connection->next_timestamp = current_timestamp();
-		}
-		remove_pending(impl, request);
-	}
-
-	if (pfd->revents & POLLIN) {
-		char buffer[BUFFER_SIZE];
-		addr_record_t src;
-		int left = 1000; // limit to ensure update is run and new agents are processed
-		int ret;
-		while (left--) {
-			if ((ret = conn_mux_recv(registry, buffer, BUFFER_SIZE, &src)) <= 0) {
-				break;
-			}
-
-			if (JLOG_DEBUG_ENABLED) {
-				char src_str[ADDR_MAX_STRING_LEN];
-				addr_record_to_string(&src, src_str, ADDR_MAX_STRING_LEN);
-				JLOG_DEBUG("Demultiplexing incoming datagram from %s", src_str);
-			}
-
-			++impl->received;
-			char *data = buffer;
-			size_t size = (size_t)ret;
-			addr_record_t relay;
-			int relayed =
-			    impl->proxy ? mux_proxy_receive(impl->proxy, &data, &size, &src, &relay, now) : 0;
-			if (relayed < 0) {
-				++impl->rejected;
-				continue;
-			}
-			process_datagram(registry, data, size, &src, relayed ? &relay : NULL, now);
-		}
-
-		if (ret < 0) {
-			conn_mux_fail(registry);
-			mutex_unlock(&registry->mutex);
-			return -1;
-		}
-	}
+	turn_poll_set_process(set, registry, NULL, conn_mux_turn_updated);
 
 	for (int i = 0; i < registry->agents_size; ++i) {
 		juice_agent_t *agent = registry->agents[i];
@@ -888,25 +944,121 @@ int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd) {
 	return 0;
 }
 
-int conn_mux_recv(conn_registry_t *registry, char *buffer, size_t size, addr_record_t *src) {
-	JLOG_VERBOSE("Receiving datagram");
-	registry_impl_t *registry_impl = registry->impl;
+static int conn_mux_recv(socket_t socket, char *buffer, size_t size, addr_record_t *src) {
 	int len;
-	while ((len = udp_recvfrom(registry_impl->sock, buffer, size, src)) == 0) {
+	while ((len = udp_recvfrom(socket, buffer, size, src)) == 0) {
 		// Empty datagram (used to interrupt)
 	}
-
 	if (len < 0) {
-		if (sockerrno == SEAGAIN || sockerrno == SEWOULDBLOCK) {
-			JLOG_VERBOSE("No more datagrams to receive");
+		int error = sockerrno;
+		if (error == SEAGAIN || error == SEWOULDBLOCK)
 			return 0;
-		}
-		JLOG_ERROR("recvfrom failed, errno=%d", sockerrno);
-		return -1;
+		if (error == SEMSGSIZE)
+			return -SEMSGSIZE; // Winsock consumes a truncated datagram and reports this error.
+		JLOG_ERROR("recvfrom failed, errno=%d", error);
 	}
+	return len;
+}
 
-	addr_unmap_inet6_v4mapped((struct sockaddr *)&src->addr, &src->len);
-	return len; // len > 0
+static nfds_t conn_mux_udp_pollfds(conn_registry_t *registry, struct pollfd *pfd, nfds_t size) {
+	registry_impl_t *impl = registry->impl;
+	nfds_t needed = 1 + impl->sockets_count;
+	if (size >= needed) {
+		pfd[0] = (struct pollfd){.fd = impl->sock, .events = POLLIN};
+		for (nfds_t i = 0; i < impl->sockets_count; ++i)
+			pfd[i + 1] = (struct pollfd){.fd = impl->sockets[i].socket, .events = POLLIN};
+	}
+	return needed;
+}
+
+static void replay_request(conn_registry_t *registry, pending_request_t *request,
+                           juice_agent_t *agent, timestamp_t now) {
+	registry_impl_t *impl = registry->impl;
+	const addr_record_t *relay = request->relayed ? &request->relay : NULL;
+	map_entry_t *entry = find_map_entry(impl, &request->src, false);
+	if ((!entry || entry->type != MAP_ENTRY_TYPE_FULL) &&
+	    map_source(registry, &request->src, relay, agent, now, request->socket)) {
+		conn_impl_t *connection = agent->conn_impl;
+		if (agent_conn_recv_on(agent, request->data, request->size, &request->src,
+		                      impl->shared ? request->socket : INVALID_SOCKET) != 0)
+			connection->finished = true;
+		connection->next_timestamp = current_timestamp();
+		++impl->replayed;
+	}
+	remove_pending(impl, request);
+}
+
+static void conn_mux_process_pending(conn_registry_t *registry, timestamp_t now) {
+	registry_impl_t *impl = registry->impl;
+	expire_pending(impl, now);
+	while (impl->ready_head) {
+		pending_request_t *request = impl->ready_head;
+		if (is_ready(request->agent))
+			replay_request(registry, request, request->agent, now);
+		else
+			remove_pending(impl, request);
+	}
+	if (!impl->shared_open || !impl->pending_head) return;
+	// A direct agent on a shared endpoint takes matching requests that arrived before it.
+	for (int i = 0; i < registry->agents_size; ++i) {
+		juice_agent_t *agent = registry->agents[i];
+		if (!is_ready(agent) || !agent->config.mux_direct || !*agent->remote.ice_ufrag ||
+		    agent->state < JUICE_STATE_CONNECTING || agent->state == JUICE_STATE_FAILED)
+			continue;
+		conn_impl_t *connection = agent->conn_impl;
+		if (connection->replay_checked) continue;
+		connection->replay_checked = true;
+		pending_request_t *request = impl->pending_head;
+		while (request && !connection->finished) {
+			pending_request_t *next = request->next;
+			if (socket_allowed(impl, request->socket, agent) &&
+			    strcmp(request->local_ufrag, agent->local.ice_ufrag) == 0 &&
+			    strcmp(request->remote_ufrag, agent->remote.ice_ufrag) == 0 &&
+			    authenticates(agent, request->data, request->size)) {
+				replay_request(registry, request, agent, now);
+			}
+			request = next;
+		}
+	}
+}
+
+static int conn_mux_process_udp(conn_registry_t *registry, struct pollfd *pfd,
+                                nfds_t udp_count, timestamp_t now) {
+	registry_impl_t *impl = registry->impl;
+	// The endpoint can stop or add sockets while poll releases the registry lock.
+	for (nfds_t i = 0; i < udp_count && i <= impl->sockets_count; ++i) {
+		if (pfd[i].revents & (POLLERR | POLLNVAL)) return -1;
+		if (!(pfd[i].revents & POLLIN)) continue;
+		// Read the whole UDP datagram to detect oversized packets and count their wire bytes.
+		char buffer[UINT16_MAX];
+		addr_record_t src;
+		socket_t socket = pfd[i].fd;
+		int left = 1000;
+		while (left--) {
+			int received = conn_mux_recv(socket, buffer, sizeof(buffer), &src);
+			if (received < 0 && received != -SEMSGSIZE) return -1;
+			if (!received) break;
+			if (impl->shared && i == 0) continue; // Only the internal wake socket
+			++impl->received;
+			if (received > 0) impl->bytes_received += received;
+			if (received < 0 || received > MAX_MUX_DATAGRAM_SIZE) {
+				++impl->rejected;
+				continue;
+			}
+			char *data = buffer;
+			size_t size = (size_t)received;
+			addr_record_t relay;
+			int relayed =
+			    impl->proxy ? mux_proxy_receive(impl->proxy, &data, &size, &src, &relay, now) : 0;
+			if (relayed < 0) {
+				++impl->rejected;
+				++impl->relay_dropped;
+				continue;
+			}
+			process_datagram(registry, data, size, &src, relayed ? &relay : NULL, now, socket);
+		}
+	}
+	return 0;
 }
 
 void conn_mux_fail(conn_registry_t *registry) {
@@ -921,17 +1073,21 @@ void conn_mux_fail(conn_registry_t *registry) {
 }
 
 int conn_mux_run(conn_registry_t *registry) {
-	struct pollfd pfd[1];
+	turn_poll_set_t set = {0};
 	timestamp_t next_timestamp;
-	while (conn_mux_prepare(registry, pfd, &next_timestamp) > 0) {
+	while (conn_mux_prepare(registry, &set, &next_timestamp) > 0) {
 		timediff_t timediff = next_timestamp - current_timestamp();
 		if (timediff < 0)
 			timediff = 0;
 
 		JLOG_VERBOSE("Entering poll for %d ms", (int)timediff);
-		int ret = poll(pfd, 1, (int)timediff);
+		int ret = poll(set.pfds, set.size, (int)timediff);
 		JLOG_VERBOSE("Leaving poll");
 		if (ret < 0) {
+#ifdef _WIN32
+			if (sockerrno == WSAENOTSOCK)
+				continue; // A descriptor was removed while polling.
+#endif
 			if (sockerrno == SEINTR || sockerrno == SEAGAIN) {
 				JLOG_VERBOSE("poll interrupted");
 				continue;
@@ -941,11 +1097,12 @@ int conn_mux_run(conn_registry_t *registry) {
 			}
 		}
 
-		if (conn_mux_process(registry, pfd) < 0)
+		if (conn_mux_process(registry, &set) < 0)
 			break;
 	}
 
 	JLOG_DEBUG("Leaving connections thread");
+	turn_poll_set_cleanup(&set);
 	return 0;
 }
 
@@ -969,7 +1126,9 @@ void conn_mux_cleanup(juice_agent_t *agent) {
 
 	mutex_lock(&registry->mutex);
 	registry_impl_t *registry_impl = registry->impl;
+	mutex_lock(&registry_impl->send_mutex);
 	remove_map_entries(registry_impl, agent);
+	mutex_unlock(&registry_impl->send_mutex);
 	pending_request_t *request = registry_impl->pending_head;
 	while (request) {
 		pending_request_t *next = request->next;
@@ -1024,31 +1183,122 @@ int conn_mux_interrupt(juice_agent_t *agent) {
 	return conn_mux_interrupt_registry(registry);
 }
 
+static bool is_loopback(const addr_record_t *record) {
+	if (record->addr.ss_family == AF_INET)
+		return (ntohl(((const struct sockaddr_in *)&record->addr)->sin_addr.s_addr) >> 24) == 127;
+	return record->addr.ss_family == AF_INET6 &&
+	       IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *)&record->addr)->sin6_addr);
+}
+
+static mux_socket_t *find_socket(registry_impl_t *impl, socket_t socket) {
+	for (nfds_t i = 0; i < impl->sockets_count; ++i)
+		if (impl->sockets[i].socket == socket)
+			return impl->sockets + i;
+	return NULL;
+}
+
+static bool can_send_from(const mux_socket_t *local, const addr_record_t *to,
+                          const juice_agent_t *agent) {
+	return local->local.addr.ss_family == to->addr.ss_family &&
+	       agent_candidate_address_allowed(agent, &local->local);
+}
+
+static mux_socket_t *outbound_socket(registry_impl_t *impl, const addr_record_t *dst,
+                                    const addr_record_t *to, const juice_agent_t *agent) {
+	mux_socket_t *fallback = NULL;
+	map_entry_t *route = find_map_entry(impl, dst, false);
+	if (route && (route->type != MAP_ENTRY_TYPE_FULL || route->agent != agent))
+		route = NULL;
+	for (nfds_t i = 0; i < impl->sockets_count; ++i) {
+		mux_socket_t *local = impl->sockets + i;
+		if (!can_send_from(local, to, agent))
+			continue;
+		if (route && route->socket == local->socket)
+			return local;
+		if (addr_record_is_equal(&local->local, to, false) || !fallback ||
+		    (is_loopback(&local->local) == is_loopback(to) &&
+		     is_loopback(&fallback->local) != is_loopback(to)))
+			fallback = local;
+	}
+	return fallback;
+}
+
+socket_t conn_mux_check_socket(juice_agent_t *agent, const addr_record_t *dst, socket_t previous) {
+	conn_impl_t *connection = agent->conn_impl;
+	registry_impl_t *impl = connection->registry->impl;
+	mutex_lock(&impl->send_mutex);
+	const addr_record_t *relay = impl->proxy ? mux_proxy_relay(impl->proxy, dst) : NULL;
+	const addr_record_t *to = relay ? relay : dst;
+	mux_socket_t *source = find_socket(impl, previous);
+	if (source) {
+		nfds_t index = (nfds_t)(source - impl->sockets);
+		for (nfds_t next = 1; next < impl->sockets_count; ++next) {
+			mux_socket_t *candidate = impl->sockets + (index + next) % impl->sockets_count;
+			if (can_send_from(candidate, to, agent)) {
+				source = candidate;
+				break;
+			}
+		}
+	} else if (impl->shared) {
+		source = outbound_socket(impl, dst, to, agent);
+	}
+	socket_t result = source ? source->socket : INVALID_SOCKET;
+	mutex_unlock(&impl->send_mutex);
+	return result;
+}
+
+bool conn_mux_get_local_address(juice_agent_t *agent, socket_t socket, addr_record_t *local) {
+	conn_impl_t *connection = agent->conn_impl;
+	registry_impl_t *impl = connection->registry->impl;
+	mutex_lock(&impl->send_mutex);
+	mux_socket_t *source = find_socket(impl, socket);
+	if (source)
+		*local = source->local;
+	bool found = source != NULL;
+	mutex_unlock(&impl->send_mutex);
+	return found;
+}
+
+bool conn_mux_has_proxy(const juice_agent_t *agent) {
+	const registry_impl_t *impl = agent->registry->impl;
+	return impl->proxy != NULL; // caller holds the registry lock
+}
+
 int conn_mux_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
                   int ds) {
+	return conn_mux_send_from(agent, INVALID_SOCKET, dst, data, size, ds);
+}
+
+int conn_mux_send_from(juice_agent_t *agent, socket_t source, const addr_record_t *dst,
+                       const char *data, size_t size, int ds) {
 	conn_impl_t *conn_impl = agent->conn_impl;
-	registry_impl_t *registry_impl = conn_impl->registry->impl;
+	registry_impl_t *impl = conn_impl->registry->impl;
+	mutex_lock(&impl->send_mutex);
 
-	mutex_lock(&registry_impl->send_mutex);
-
-	if (registry_impl->send_ds >= 0 && registry_impl->send_ds != ds) {
-		JLOG_VERBOSE("Setting Differentiated Services field to 0x%X", ds);
-		if (udp_set_diffserv(registry_impl->sock, ds) == 0)
-			registry_impl->send_ds = ds;
-		else
-			registry_impl->send_ds = -1; // disable for next time
-	}
-
-	JLOG_VERBOSE("Sending datagram, size=%d", size);
-
-	const addr_record_t *to =
-	    registry_impl->proxy ? mux_proxy_route(registry_impl->proxy, dst, data, size) : dst;
+	const addr_record_t *to = impl->proxy ? mux_proxy_route(impl->proxy, dst, data, size) : dst;
 	if (!to) {
-		JLOG_VERBOSE("Dropping datagram to a destination no relay routes");
-		mutex_unlock(&registry_impl->send_mutex);
+		++impl->relay_filtered;
+		mutex_unlock(&impl->send_mutex);
 		return (int)size; // lost, as far as the agent can tell
 	}
-	int ret = udp_sendto_family(registry_impl->sock, registry_impl->sock_family, data, size, to);
+	socket_t socket = impl->sock;
+	int sock_family = impl->sock_family;
+	int *send_ds = &impl->send_ds;
+	if (impl->shared) {
+		mux_socket_t *local = source == INVALID_SOCKET ? outbound_socket(impl, dst, to, agent)
+		                                               : find_socket(impl, source);
+		if (!local || !can_send_from(local, to, agent)) {
+			mutex_unlock(&impl->send_mutex);
+			return -SENETUNREACH;
+		}
+		socket = local->socket;
+		sock_family = local->local.addr.ss_family;
+		send_ds = &local->send_ds;
+	}
+	if (*send_ds >= 0 && *send_ds != ds)
+		*send_ds = udp_set_diffserv(socket, ds) == 0 ? ds : -1;
+
+	int ret = udp_sendto_family(socket, sock_family, data, size, to);
 	if (ret < 0) {
 		ret = -sockerrno;
 		if (sockerrno == SEAGAIN || sockerrno == SEWOULDBLOCK)
@@ -1057,17 +1307,31 @@ int conn_mux_send(juice_agent_t *agent, const addr_record_t *dst, const char *da
 			JLOG_WARN("Send failed, datagram is too large");
 		else
 			JLOG_WARN("Send failed, errno=%d", sockerrno);
+	} else {
+		++impl->sent;
+		impl->bytes_sent += ret;
 	}
 
-	mutex_unlock(&registry_impl->send_mutex);
+	mutex_unlock(&impl->send_mutex);
 	return ret;
 }
 
 int conn_mux_get_addrs(juice_agent_t *agent, addr_record_t *records, size_t size) {
 	conn_impl_t *conn_impl = agent->conn_impl;
-	registry_impl_t *registry_impl = conn_impl->registry->impl;
+	conn_registry_t *registry = conn_impl->registry;
+	registry_impl_t *impl = registry->impl;
+	if (!impl->shared)
+		return udp_get_addrs(impl->sock, records, size);
 
-	return udp_get_addrs(registry_impl->sock, records, size);
+	mutex_lock(&registry->mutex);
+	size_t count = 0;
+	for (nfds_t i = 0; i < impl->sockets_count && count < size; ++i) {
+		const addr_record_t *local = &impl->sockets[i].local;
+		if (agent_candidate_address_allowed(agent, local))
+			records[count++] = *local;
+	}
+	mutex_unlock(&registry->mutex);
+	return (int)count;
 }
 
 int conn_mux_stop_listen(conn_registry_t *registry) {
@@ -1118,16 +1382,13 @@ bool conn_mux_can_release_registry(conn_registry_t *registry) {
 	       !registry_impl->pending_closing && !registry_impl->proxy;
 }
 
-int conn_mux_listen_pending(conn_registry_t *registry, const juice_mux_pending_config_t *config,
-                           juice_cb_mux_pending_t cb, void *user_ptr) {
-	registry_impl_t *impl = registry->impl;
-	if (!cb || impl->cb_mux_incoming || impl->cb_mux_pending || impl->pending_closing)
-		return JUICE_ERR_NOT_AVAIL;
-	unsigned int limit = config && config->max_pending ? config->max_pending : 256;
-	unsigned int timeout = config && config->timeout_ms ? config->timeout_ms : 5000;
-	if (limit > 4096 || timeout > 30000) return JUICE_ERR_INVALID;
+static int resize_pending(registry_impl_t *impl, unsigned int limit) {
+	// The limit is independent of the size of the hash tables. Bound initial
+	// allocation even for a very large application-supplied pending limit.
 	unsigned int buckets = 1;
-	while (buckets < limit * 2) buckets *= 2;
+	unsigned int desired = limit < 4096 ? limit * 2 : 8192;
+	while (buckets < desired) buckets *= 2;
+	if (buckets == impl->pending_bucket_count) return 0;
 	pending_request_t **table = calloc(buckets, sizeof(*table));
 	pending_request_t **ids = calloc(buckets, sizeof(*ids));
 	if (!table || !ids) { free(table); free(ids); return JUICE_ERR_FAILED; }
@@ -1136,7 +1397,6 @@ int conn_mux_listen_pending(conn_registry_t *registry, const juice_mux_pending_c
 	impl->pending_buckets = table;
 	impl->pending_ids = ids;
 	impl->pending_bucket_count = buckets;
-	// Already-attached requests belong to their agents, even across listener stop.
 	for (pending_request_t *request = impl->pending_head; request; request = request->next) {
 		unsigned long bucket = pending_hash(&request->src, request->local_ufrag,
 		                                   request->remote_ufrag) % buckets;
@@ -1145,11 +1405,93 @@ int conn_mux_listen_pending(conn_registry_t *registry, const juice_mux_pending_c
 		request->id_next = ids[request->id % buckets];
 		ids[request->id % buckets] = request;
 	}
+	return 0;
+}
+
+int conn_mux_listen_pending(conn_registry_t *registry, const juice_mux_pending_config_t *config,
+                           juice_cb_mux_pending_t cb, void *user_ptr) {
+	registry_impl_t *impl = registry->impl;
+	if (!cb || impl->cb_mux_incoming || impl->cb_mux_pending || impl->pending_closing ||
+	    impl->shared_open != (config && config->shared_endpoint))
+		return JUICE_ERR_NOT_AVAIL;
+	unsigned int limit = config && config->max_pending ? config->max_pending : 256;
+	unsigned int timeout = config && config->timeout_ms ? config->timeout_ms : 5000;
+	if (resize_pending(impl, limit) != 0) return JUICE_ERR_FAILED;
 	impl->max_pending = limit;
 	impl->pending_timeout_ms = timeout;
 	impl->pending_required = true;
+	impl->hold_unknown = !impl->shared;
 	impl->cb_mux_pending = cb;
 	impl->mux_pending_user_ptr = user_ptr;
+	return 0;
+}
+
+int conn_mux_configure_endpoint(conn_registry_t *registry, unsigned int limit,
+                                uint64_t timeout, bool hold_unknown) {
+	registry_impl_t *impl = registry->impl;
+	if (!impl->shared_open || !impl->cb_mux_pending) return JUICE_ERR_NOT_AVAIL;
+	if (resize_pending(impl, limit) != 0) return JUICE_ERR_FAILED;
+	if (impl->pending_timeout_ms != timeout) {
+		for (pending_request_t *request = impl->expiry_head; request; request = request->expiry_next) {
+			request->deadline = timeout > (uint64_t)(INT64_MAX - request->received_at)
+			    ? INT64_MAX : request->received_at + (timestamp_t)timeout;
+		}
+		impl->pending_timeout_ms = timeout;
+		expire_pending(impl, current_timestamp());
+	}
+	pending_request_t *request = impl->pending_tail;
+	while (impl->pending_count > limit && request) {
+		pending_request_t *previous = request->previous;
+		if (!request->agent) {
+			++impl->pending_dropped;
+			++impl->rejected;
+			remove_pending(impl, request);
+		}
+		request = previous;
+	}
+	impl->max_pending = limit;
+	impl->hold_unknown = hold_unknown;
+	conn_mux_interrupt_registry(registry);
+	return 0;
+}
+
+int conn_mux_bind_endpoint(conn_registry_t *registry, const char *address,
+                           char *reason, size_t reason_size) {
+	registry_impl_t *impl = registry->impl;
+	if (!impl->shared_open || !impl->cb_mux_pending) return JUICE_ERR_NOT_AVAIL;
+	if (reason && reason_size) reason[0] = '\0';
+	int bind_error = 0;
+	udp_socket_config_t config = {.bind_address = address, .port_begin = impl->port,
+	    .port_end = impl->port, .bind_error = &bind_error};
+	socket_t socket = udp_create_socket(&config);
+	addr_record_t local;
+	if (socket == INVALID_SOCKET || udp_get_bound_addr(socket, &local) < 0) {
+		if (socket != INVALID_SOCKET) closesocket(socket);
+		if (reason && reason_size) {
+#ifdef _WIN32
+			if (bind_error == WSAEADDRINUSE) snprintf(reason, reason_size, "Address already in use");
+			else if (bind_error == WSAEADDRNOTAVAIL) snprintf(reason, reason_size, "Cannot assign requested address");
+			else if (bind_error == WSAEACCES) snprintf(reason, reason_size, "Permission denied");
+			else reason[0] = '\0';
+#else
+			if (bind_error) snprintf(reason, reason_size, "%s", strerror(bind_error));
+			else reason[0] = '\0';
+#endif
+		}
+		return JUICE_ERR_FAILED;
+	}
+	mutex_lock(&impl->send_mutex);
+	mux_socket_t *sockets = realloc(impl->sockets, (impl->sockets_count + 1) * sizeof(*sockets));
+	if (sockets) {
+		impl->sockets = sockets;
+		impl->sockets[impl->sockets_count++] = (mux_socket_t){socket, local, 0};
+	}
+	mutex_unlock(&impl->send_mutex);
+	if (!sockets) {
+		closesocket(socket);
+		return JUICE_ERR_FAILED;
+	}
+	conn_mux_interrupt_registry(registry);
 	return 0;
 }
 
@@ -1183,6 +1525,14 @@ void conn_mux_wait_pending_callbacks(conn_registry_t *registry) {
 void conn_mux_finish_stop_pending(conn_registry_t *registry) {
 	registry_impl_t *impl = registry->impl;
 	impl->pending_closing = false;
+	if (impl->shared) {
+		mutex_lock(&impl->send_mutex);
+		impl->shared_open = false;
+		for (nfds_t i = 0; i < impl->sockets_count; ++i)
+			closesocket(impl->sockets[i].socket);
+		impl->sockets_count = 0;
+		mutex_unlock(&impl->send_mutex);
+	}
 	conn_mux_interrupt_registry(registry);
 }
 
@@ -1231,14 +1581,29 @@ int conn_mux_reject_request(conn_registry_t *registry, uint64_t id) {
 	pending_request_t *request = pending_by_id(impl, id);
 	if (!request || request->agent) return JUICE_ERR_NOT_AVAIL;
 	++impl->rejected;
+	++impl->application_rejected;
 	remove_pending(impl, request);
 	return 0;
 }
 
 void conn_mux_get_stats(conn_registry_t *registry, juice_mux_stats_t *stats) {
 	registry_impl_t *impl = registry->impl;
-	*stats = (juice_mux_stats_t){impl->received, impl->rejected, registry->agents_count,
-		impl->map_count, impl->pending_count, impl->notifications, impl->duplicates};
+	int sessions = registry->agents_count;
+	if (impl->shared) {
+		for (int i = 0; i < registry->agents_size; ++i)
+			if (registry->agents[i] && registry->agents[i]->stun_monitoring) --sessions;
+	}
+	mutex_lock(&impl->send_mutex);
+	*stats = (juice_mux_stats_t){
+		.received = impl->received, .rejected = impl->rejected, .agents = sessions,
+		.mapped_tuples = impl->map_count, .pending = impl->pending_count,
+		.notifications = impl->notifications, .duplicates = impl->duplicates,
+		.bytes_received = impl->bytes_received, .sent = impl->sent, .bytes_sent = impl->bytes_sent,
+		.unroutable = impl->unroutable, .unauthenticated = impl->unauthenticated,
+		.pending_dropped = impl->pending_dropped, .replayed = impl->replayed, .expired = impl->expired,
+		.application_rejected = impl->application_rejected, .relay_dropped = impl->relay_dropped,
+		.relay_filtered = impl->relay_filtered};
+	mutex_unlock(&impl->send_mutex);
 }
 
 int conn_mux_set_admission(conn_registry_t *registry, const juice_mux_admission_t *config) {
@@ -1248,26 +1613,45 @@ int conn_mux_set_admission(conn_registry_t *registry, const juice_mux_admission_
 		destroy_admission(impl);
 		return 0;
 	}
-	if (config->context_size > MAX_ADMISSION_CONTEXT || (config->context_size && !config->context) ||
-	    config->keys_count < 0 || config->keys_count > MAX_ADMISSION_KEYS ||
-	    (config->keys_count && !config->keys))
+	if (config->context_size > SIZE_MAX - 256 || (config->context_size && !config->context) ||
+	    config->keys_count < 0 || (config->keys_count && !config->keys) ||
+	    (size_t)config->keys_count > (SIZE_MAX - sizeof(admission_t)) / sizeof(admission_key_t))
 		return JUICE_ERR_INVALID;
-	for (int i = 0; i < config->keys_count; ++i) {
-		const juice_mux_admission_key_t *key = &config->keys[i];
-		size_t prefix = key->ufrag_prefix ? strlen(key->ufrag_prefix) : 0;
-		if (prefix < 1 || prefix > MAX_ADMISSION_PREFIX || !key->secret || key->secret_size < 1 ||
-		    key->secret_size > MAX_ADMISSION_SECRET)
-			return JUICE_ERR_INVALID;
-	}
-	admission_t *admission = calloc(1, sizeof(*admission));
+	if (!impl->shared && (config->context_size > MAX_ADMISSION_CONTEXT ||
+	                      config->keys_count > MAX_ADMISSION_KEYS))
+		return JUICE_ERR_INVALID;
+
+	admission_t *admission = calloc(1, sizeof(*admission) + config->keys_count * sizeof(admission_key_t));
 	if (!admission) return JUICE_ERR_FAILED;
 	admission->context_size = config->context_size;
-	if (config->context_size) memcpy(admission->context, config->context, config->context_size);
 	admission->keys_count = config->keys_count;
+	admission->input = malloc(config->context_size + 256);
+	if (!admission->input) {
+		free_admission(admission);
+		return JUICE_ERR_FAILED;
+	}
+	if (config->context_size) memcpy(admission->input, config->context, config->context_size);
+
 	for (int i = 0; i < config->keys_count; ++i) {
-		strcpy(admission->keys[i].prefix, config->keys[i].ufrag_prefix);
-		admission->keys[i].secret_size = config->keys[i].secret_size;
-		memcpy(admission->keys[i].secret, config->keys[i].secret, config->keys[i].secret_size);
+		const juice_mux_admission_key_t *source = &config->keys[i];
+		size_t prefix = source->ufrag_prefix ? strlen(source->ufrag_prefix) : 0;
+		if (!prefix || (source->secret_size && !source->secret) ||
+		    (!impl->shared && (prefix > MAX_ADMISSION_PREFIX || !source->secret_size ||
+		                      source->secret_size > MAX_ADMISSION_SECRET))) {
+			free_admission(admission);
+			return JUICE_ERR_INVALID;
+		}
+		admission_key_t *key = &admission->keys[i];
+		key->prefix = malloc(prefix);
+		key->secret = malloc(source->secret_size ? source->secret_size : 1);
+		if (!key->prefix || !key->secret) {
+			free_admission(admission);
+			return JUICE_ERR_FAILED;
+		}
+		key->prefix_size = prefix;
+		key->secret_size = source->secret_size;
+		memcpy(key->prefix, source->ufrag_prefix, prefix);
+		if (key->secret_size) memcpy(key->secret, source->secret, key->secret_size);
 	}
 	destroy_admission(impl);
 	impl->admission = admission;
@@ -1298,7 +1682,18 @@ int conn_mux_set_proxy_protocol(conn_registry_t *registry, const char *const *pr
 	mux_proxy_t *previous = impl->proxy;
 	impl->proxy = proxy;
 	mutex_unlock(&impl->send_mutex);
+	bool enabled = proxy && !previous;
 	mux_proxy_destroy(previous);
+	if (enabled) {
+		timestamp_t now = current_timestamp();
+		for (int i = 0; i < registry->agents_size; ++i) {
+			juice_agent_t *agent = registry->agents[i];
+			if (is_ready(agent) && agent->turn_connections_count) {
+				conn_impl_t *connection = agent->conn_impl;
+				connection->next_timestamp = now;
+			}
+		}
+	}
 	// So the thread sees whether it is still needed. A failure logs, and its poll times out anyway.
 	conn_mux_interrupt_registry(registry);
 	return 0;

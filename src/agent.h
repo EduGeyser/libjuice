@@ -18,6 +18,7 @@
 #include "thread.h"
 #include "timestamp.h"
 #include "turn.h"
+#include "turn_connection.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -62,7 +63,7 @@
 
 // Max STUN and TURN server entries
 #define MAX_SERVER_ENTRIES_COUNT 2 // max STUN server entries
-#define MAX_RELAY_ENTRIES_COUNT 2  // max TURN server entries
+#define MAX_RELAY_ENTRIES_COUNT JUICE_MAX_TURN_SERVERS_COUNT
 
 // Max TURN redirections for ALTERNATE-SERVER mechanism
 #define MAX_TURN_REDIRECTIONS 1
@@ -72,7 +73,8 @@
 #define MAX_HOST_CANDIDATES_COUNT ((ICE_MAX_CANDIDATES_COUNT - MAX_STUN_SERVER_RECORDS_COUNT) / 2)
 #define MAX_PEER_REFLEXIVE_CANDIDATES_COUNT MAX_HOST_CANDIDATES_COUNT
 #define MAX_CANDIDATE_PAIRS_COUNT (ICE_MAX_CANDIDATES_COUNT * (1 + MAX_RELAY_ENTRIES_COUNT))
-#define MAX_STUN_ENTRIES_COUNT (MAX_CANDIDATE_PAIRS_COUNT + MAX_STUN_SERVER_RECORDS_COUNT)
+#define MAX_STUN_ENTRIES_COUNT \
+	(MAX_CANDIDATE_PAIRS_COUNT + MAX_STUN_SERVER_RECORDS_COUNT + MAX_RELAY_ENTRIES_COUNT)
 
 #define AGENT_TURN_MAP_SIZE ICE_MAX_CANDIDATES_COUNT
 
@@ -98,12 +100,23 @@ typedef enum agent_stun_entry_state {
 	AGENT_STUN_ENTRY_STATE_IDLE
 } agent_stun_entry_state_t;
 
+typedef struct agent_turn_server {
+	juice_turn_server_t settings;
+	juice_turn_transport_t transport;
+} agent_turn_server_t;
+
 typedef struct agent_turn_state {
 	turn_map_t map;
 	stun_credentials_t credentials;
 	const char *password;
 	bool sent_with_credentials; // Whether a request has been sent with the current credentials
 	int auth_retries; // 401s with an unchanged nonce received after that
+	const char *host;
+	juice_turn_transport_t transport;
+	turn_connection_t *connection;
+	timediff_t refresh_period;
+	bool dedicated;
+	bool reconnect;
 } agent_turn_state_t;
 
 typedef struct agent_stun_entry {
@@ -118,6 +131,15 @@ typedef struct agent_stun_entry {
 	timediff_t retransmission_timeout;
 	int retransmissions;
 	bool transaction_id_expired;
+	uint8_t measured_transaction_id[STUN_TRANSACTION_ID_SIZE];
+	timestamp_t check_sent_at;
+	int check_rtt_ms;
+	bool check_retransmitted;
+	socket_t check_socket;
+	socket_t first_check_socket;
+	socket_t nomination_socket;
+	atomic(socket_t) valid_socket;
+	bool probe_another_socket;
 	tcp_state_t tcp_state;
 
 	// STUN server observations; never used as ICE peer consent.
@@ -139,10 +161,17 @@ typedef struct agent_stun_entry {
 
 struct juice_agent {
 	juice_config_t config;
+	agent_turn_server_t *turn_servers;
+	int turn_servers_count;
+	int turn_connections_count;
+	agent_stun_entry_t *turn_connections[MAX_RELAY_ENTRIES_COUNT];
 	juice_state_t state;
 	agent_mode_t mode;
 	juice_ice_tcp_mode_t ice_tcp_mode;
 	bool stun_monitoring;
+	bool disable_ipv6;
+	addr_record_t *candidate_addresses;
+	size_t candidate_addresses_count;
 
 	ice_description_t local;
 	ice_description_t remote;
@@ -150,6 +179,9 @@ struct juice_agent {
 	ice_candidate_pair_t candidate_pairs[MAX_CANDIDATE_PAIRS_COUNT];
 	ice_candidate_pair_t *ordered_pairs[MAX_CANDIDATE_PAIRS_COUNT];
 	ice_candidate_pair_t *selected_pair;
+	ice_candidate_pair_t *reported_pair;
+	addr_record_t reported_local;
+	ice_candidate_type_t reported_local_type;
 	int candidate_pairs_count;
 
 	agent_stun_entry_t entries[MAX_STUN_ENTRIES_COUNT];
@@ -160,6 +192,7 @@ struct juice_agent {
 	timestamp_t pac_timestamp; // Patiently Awaiting Connectivity timer
 	timestamp_t nomination_timestamp;
 	bool gathering_done;
+	bool resolving_servers;
 
 	conn_registry_t *registry;
 	int conn_index;
@@ -173,6 +206,10 @@ juice_agent_t *agent_create(const juice_config_t *config);
 void agent_destroy(juice_agent_t *agent);
 
 int agent_gather_candidates(juice_agent_t *agent);
+int agent_set_candidate_addresses(juice_agent_t *agent, bool disable_ipv6,
+                                  const char *const *addresses, size_t count);
+bool agent_candidate_address_allowed(const juice_agent_t *agent, const addr_record_t *local);
+int agent_get_selected_rtt(juice_agent_t *agent);
 int agent_set_stun_monitoring(juice_agent_t *agent, bool enabled);
 int agent_get_stun_binding(juice_agent_t *agent, unsigned int index, juice_stun_binding_t *binding);
 int agent_resolve_servers(juice_agent_t *agent);
@@ -180,7 +217,10 @@ int agent_get_local_description(juice_agent_t *agent, char *buffer, size_t size)
 int agent_set_remote_description(juice_agent_t *agent, const char *sdp);
 int agent_add_remote_candidate(juice_agent_t *agent, const char *sdp);
 int agent_set_local_ice_attributes(juice_agent_t *agent, const char *ufrag, const char *pwd);
-int agent_add_turn_server(juice_agent_t *agent, const juice_turn_server_t *turn_server);
+int agent_add_turn_server(juice_agent_t *agent, const juice_turn_server_t *turn_server,
+                          juice_turn_transport_t transport);
+bool agent_turn_connection_process(juice_agent_t *agent, int index, uint64_t generation,
+                               short events);
 int agent_set_remote_gathering_done(juice_agent_t *agent);
 int agent_send(juice_agent_t *agent, const char *data, size_t size, int ds);
 int agent_direct_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
@@ -194,28 +234,30 @@ int agent_get_selected_candidate_pair(juice_agent_t *agent, ice_candidate_t *loc
                                       ice_candidate_t *remote);
 
 int agent_conn_recv(juice_agent_t *agent, char *buf, size_t len, const addr_record_t *src);
+int agent_conn_recv_on(juice_agent_t *agent, char *buf, size_t len, const addr_record_t *src,
+                       socket_t socket);
 int agent_conn_update(juice_agent_t *agent, timestamp_t *next_timestamp);
 int agent_conn_tcp_state(juice_agent_t *agent, const addr_record_t *dst, tcp_state_t state);
 int agent_conn_fail(juice_agent_t *agent);
 
 int agent_input(juice_agent_t *agent, char *buf, size_t len, const addr_record_t *src,
-                const addr_record_t *relayed); // relayed may be NULL
+                const addr_record_t *relayed, socket_t socket); // relayed may be NULL
 int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp);
 void agent_change_state(juice_agent_t *agent, juice_state_t state);
-void agent_report_selected_pair(juice_agent_t *agent, const ice_candidate_pair_t *pair);
 int agent_verify_stun_binding(juice_agent_t *agent, void *buf, size_t size,
                               const stun_message_t *msg);
 int agent_verify_credentials(juice_agent_t *agent, const agent_stun_entry_t *entry, void *buf,
                              size_t size, stun_message_t *msg);
 int agent_dispatch_stun(juice_agent_t *agent, void *buf, size_t size, stun_message_t *msg,
                         const addr_record_t *src,
-                        const addr_record_t *relayed); // relayed may be NULL
+                        const addr_record_t *relayed,
+                        agent_stun_entry_t *stream_entry, socket_t socket); // relayed may be NULL
 int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
                                agent_stun_entry_t *entry, const addr_record_t *src,
-                               const addr_record_t *relayed); // relayed may be NULL
+                               const addr_record_t *relayed, socket_t socket); // relayed may be NULL
 int agent_send_stun_binding(juice_agent_t *agent, agent_stun_entry_t *entry, stun_class_t msg_class,
                             unsigned int error_code, const uint8_t *transaction_id,
-                            const addr_record_t *mapped);
+                            const addr_record_t *mapped, socket_t socket);
 int agent_process_turn_allocate(juice_agent_t *agent, const stun_message_t *msg,
                                 agent_stun_entry_t *entry);
 int agent_send_turn_allocate_request(juice_agent_t *agent, const agent_stun_entry_t *entry,
