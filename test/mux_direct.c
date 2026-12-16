@@ -274,7 +274,8 @@ static void shared_endpoint_keeps_nominated_socket(bool nominate_another_socket)
 	assert(established(agent));
 
 	stun_message_t nomination = {.msg_class = STUN_CLASS_REQUEST, .msg_method = STUN_METHOD_BINDING,
-	                              .priority = 123456, .ice_controlling = 123456789, .use_candidate = true};
+	                            .priority = 123456, .has_ice_controlling = true,
+	                            .ice_controlling = 123456789, .use_candidate = true};
 	const struct sockaddr_in *nominated = nominate_another_socket ? &first : &second;
 	const struct sockaddr_in *alternate = nominate_another_socket ? &second : &first;
 	strcpy(nomination.credentials.username, "host:peer");
