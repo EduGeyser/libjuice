@@ -6,6 +6,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+#include "agent.h"
 #include "juice/juice.h"
 
 #include <stdbool.h>
@@ -238,4 +239,74 @@ static void on_recv2(juice_agent_t *agent, const char *data, size_t size, void *
 	memcpy(buffer, data, size);
 	buffer[size] = '\0';
 	printf("Received 2: %s\n", buffer);
+}
+
+int test_turn_binding_backpressure(void) {
+	juice_config_t config = {0};
+	juice_agent_t *agent = juice_create(&config);
+	if (!agent)
+		return -1;
+
+	ice_candidate_t server;
+	int result = -1;
+	if (ice_parse_candidate_sdp("a=candidate:1 1 UDP 1 127.0.0.1 3478 typ host", &server) != 0)
+		goto done;
+	if (juice_set_remote_description(agent, "a=ice-ufrag:peer\r\n"
+	                               "a=ice-pwd:012345678901234567890123456789\r\n"
+	                               "a=candidate:1 1 UDP 1 127.0.0.1 5001 typ host\r\n") != 0 ||
+	    agent->entries_count != 1)
+		goto done;
+
+	agent_turn_state_t turn = {.dedicated = true, .transport = JUICE_TURN_TRANSPORT_UDP};
+	if (turn_init_map(&turn.map, 1) != 0)
+		goto done;
+
+	turn.connection = turn_connection_open(&server.resolved, NULL, turn.transport);
+	if (!turn.connection || turn_connection_process(turn.connection, POLLOUT, NULL, NULL) < 0)
+		goto close_turn;
+
+	agent_stun_entry_t *check = agent->entries;
+	const uint8_t permission_id[STUN_TRANSACTION_ID_SIZE] = {1};
+	if (!turn_set_permission(&turn.map, permission_id, &check->record, 30000))
+		goto close_turn;
+
+	// Fill the dedicated output queue without draining it, as a stalled relay would.
+	const char frame[1024] = {0};
+	int queued;
+	do {
+		queued = turn_connection_send(turn.connection, frame, sizeof(frame), 0);
+	} while (queued > 0);
+	if (queued != -SEAGAIN)
+		goto close_turn;
+	do {
+		queued = turn_connection_send(turn.connection, frame, 4, 0);
+	} while (queued > 0);
+	if (queued != -SEAGAIN)
+		goto close_turn;
+
+	agent_stun_entry_t relay = {.type = AGENT_STUN_ENTRY_TYPE_RELAY, .turn = &turn};
+	check->relay_entry = &relay;
+	int status = agent_send_stun_binding(agent, check, STUN_CLASS_REQUEST, 0, NULL, NULL,
+	                                     INVALID_SOCKET);
+	if (status == -SEAGAIN) {
+		agent->state = JUICE_STATE_CONNECTING;
+		check->next_transmission = current_timestamp();
+		int retransmissions = check->retransmissions;
+		timestamp_t next;
+		if (agent_bookkeeping(agent, &next) == 0 && check->state == AGENT_STUN_ENTRY_STATE_PENDING &&
+		    check->retransmissions == retransmissions && check->next_transmission > 0)
+			result = 0;
+		else
+			fprintf(stderr, "TURN backpressure must leave the same ICE check pending\n");
+	} else {
+		fprintf(stderr, "Expected retryable TURN binding send, got %d\n", status);
+	}
+	check->relay_entry = NULL;
+
+close_turn:
+	turn_connection_close(turn.connection);
+	turn_destroy_map(&turn.map);
+done:
+	juice_destroy(agent);
+	return result;
 }

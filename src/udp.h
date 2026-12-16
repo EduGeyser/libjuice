@@ -18,6 +18,8 @@ typedef struct udp_socket_config {
 	const char *bind_address;
 	uint16_t port_begin;
 	uint16_t port_end;
+	bool shared_endpoint; // Mux only, for creating a shared endpoint registry
+	int *bind_error; // Optional socket error for a failed bind
 } udp_socket_config_t;
 
 socket_t udp_create_socket(const udp_socket_config_t *config);

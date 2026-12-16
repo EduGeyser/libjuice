@@ -316,7 +316,7 @@ int juice_mux_set_proxy_protocol(const char *address, int port, const char *cons
 int juice_mux_listen_pending(const char *address, int port,
                             const juice_mux_pending_config_t *pending_config,
                             juice_cb_mux_pending_t cb, void *user_ptr) {
-	if (port < 1 || port > 65535 || (pending_config &&
+	if (port < 1 || port > 65535 || (pending_config && !pending_config->shared_endpoint &&
 	    (pending_config->max_pending > 4096 || pending_config->timeout_ms > 30000)))
 		return JUICE_ERR_INVALID;
 	conn_mode_entry_t *entry = get_mode_entry(JUICE_CONCURRENCY_MODE_MUX);
@@ -327,6 +327,10 @@ int juice_mux_listen_pending(const char *address, int port,
 	conn_registry_t *registry;
 	int result;
 	if (cb) {
+		if (pending_config && pending_config->shared_endpoint) {
+			if (address) { mutex_unlock(&entry->mutex); return JUICE_ERR_INVALID; }
+			config.shared_endpoint = true;
+		}
 		if (acquire_registry(entry, &config, &registry)) {
 			mutex_unlock(&entry->mutex);
 			return JUICE_ERR_FAILED;
@@ -435,6 +439,27 @@ int juice_mux_get_proxy_relay(const char *address, int port, const char *client_
 	unlock_mux_registry(registry);
 	if (result != 0) return result;
 	return addr_record_to_string(&found, relay, size) < 0 ? JUICE_ERR_FAILED : 0;
+}
+
+int juice_mux_bind_endpoint(int port, const char *address, char *reason, size_t reason_size) {
+	addr_record_t local;
+	if (port < 1 || port > 65535 || !address || parse_numeric(address, port, &local))
+		return JUICE_ERR_INVALID;
+	conn_registry_t *registry = lock_mux_registry(NULL, port);
+	if (!registry) return JUICE_ERR_NOT_AVAIL;
+	int result = conn_mux_bind_endpoint(registry, address, reason, reason_size);
+	unlock_mux_registry(registry);
+	return result;
+}
+
+int juice_mux_configure_endpoint(int port, unsigned int max_pending, uint64_t timeout_ms,
+                                bool hold_unknown) {
+	if (port < 1 || port > 65535 || !max_pending || !timeout_ms) return JUICE_ERR_INVALID;
+	conn_registry_t *registry = lock_mux_registry(NULL, port);
+	if (!registry) return JUICE_ERR_NOT_AVAIL;
+	int result = conn_mux_configure_endpoint(registry, max_pending, timeout_ms, hold_unknown);
+	unlock_mux_registry(registry);
+	return result;
 }
 
 int juice_mux_get_stats(const char *address, int port, juice_mux_stats_t *stats) {

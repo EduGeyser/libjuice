@@ -1,6 +1,7 @@
 # libjuice
 
 NAME=libjuice
+SHARED_NAME=$(NAME)-edugeyser.so
 CC=$(CROSS)gcc
 AR=$(CROSS)ar
 RM=rm -f
@@ -43,7 +44,7 @@ OBJS=$(subst .c,.o,$(SRCS))
 TEST_SRCS=$(shell printf "%s " test/*.c)
 TEST_OBJS=$(subst .c,.o,$(TEST_SRCS))
 
-all: $(NAME).a $(NAME).so tests
+all: $(NAME).a $(SHARED_NAME) tests
 
 src/%.o: src/%.c
 	$(CC) $(CFLAGS) $(INCLUDES) -MMD -MP -o $@ -c $<
@@ -56,8 +57,11 @@ test/%.o: test/%.c
 $(NAME).a: $(OBJS)
 	$(AR) cr $@ $(OBJS)
 
-$(NAME).so: $(OBJS)
-	$(CC) $(LDFLAGS) -shared -o $@ $(OBJS) $(LDLIBS)
+$(SHARED_NAME): $(SHARED_NAME).1
+	ln -sf $< $@
+
+$(SHARED_NAME).1: $(OBJS)
+	$(CC) $(LDFLAGS) -shared -Wl,-soname,$@ -o $@ $(OBJS) $(LDLIBS)
 
 tests: $(NAME).a $(TEST_OBJS)
 	$(CC) $(LDFLAGS) -o $@ $(TEST_OBJS) $(LDLIBS) $(NAME).a
@@ -69,7 +73,7 @@ clean:
 
 dist-clean: clean
 	-$(RM) $(NAME).a
-	-$(RM) $(NAME).so
+	-$(RM) $(SHARED_NAME) $(SHARED_NAME).1
 	-$(RM) tests
 	-$(RM) include/*~
 	-$(RM) src/*~

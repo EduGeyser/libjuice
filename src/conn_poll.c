@@ -12,6 +12,7 @@
 #include "socket.h"
 #include "tcp.h"
 #include "thread.h"
+#include "turn_poll.h"
 #include "udp.h"
 
 #include <assert.h>
@@ -46,13 +47,8 @@ typedef struct conn_impl {
 	timestamp_t next_timestamp;
 } conn_impl_t;
 
-typedef struct pfds_record {
-	struct pollfd *pfds;
-	nfds_t size;
-} pfds_record_t;
-
-int conn_poll_prepare(conn_registry_t *registry, pfds_record_t *pfds, timestamp_t *next_timestamp);
-int conn_poll_process(conn_registry_t *registry, pfds_record_t *pfds);
+int conn_poll_prepare(conn_registry_t *registry, turn_poll_set_t *set, timestamp_t *next_timestamp);
+int conn_poll_process(conn_registry_t *registry, turn_poll_set_t *set);
 void conn_poll_process_udp(juice_agent_t *agent, struct pollfd *pfd);
 int conn_poll_recv_udp(socket_t sock, char *buffer, size_t size, addr_record_t *src);
 void conn_poll_process_tcp(juice_agent_t *agent, struct pollfd *pfd);
@@ -136,7 +132,7 @@ void conn_poll_registry_cleanup(conn_registry_t *registry) {
 	registry->impl = NULL;
 }
 
-int conn_poll_prepare(conn_registry_t *registry, pfds_record_t *pfds, timestamp_t *next_timestamp) {
+int conn_poll_prepare(conn_registry_t *registry, turn_poll_set_t *set, timestamp_t *next_timestamp) {
 	timestamp_t now = current_timestamp();
 	*next_timestamp = now + 60000;
 
@@ -160,18 +156,13 @@ int conn_poll_prepare(conn_registry_t *registry, pfds_record_t *pfds, timestamp_
 		}
 	}
 
-	if (pfds->size != size) {
-		struct pollfd *new_pfds = realloc(pfds->pfds, sizeof(struct pollfd) * size);
-		if (!new_pfds) {
-			JLOG_FATAL("Memory allocation for poll file descriptors failed");
-			goto error;
-		}
-		pfds->pfds = new_pfds;
-		pfds->size = size;
+	if (!turn_poll_set_prepare(set, size)) {
+		JLOG_FATAL("Memory allocation for poll file descriptors failed");
+		goto error;
 	}
 
 	registry_impl_t *registry_impl = registry->impl;
-	struct pollfd *interrupt_pfd = pfds->pfds;
+	struct pollfd *interrupt_pfd = set->pfds;
 	assert(interrupt_pfd);
 #ifdef _WIN32
 	interrupt_pfd->fd = registry_impl->interrupt_sock;
@@ -197,15 +188,15 @@ int conn_poll_prepare(conn_registry_t *registry, pfds_record_t *pfds, timestamp_
 		if (*next_timestamp > conn_impl->next_timestamp)
 			*next_timestamp = conn_impl->next_timestamp;
 
-		assert(i < pfds->size);
+		assert(i < set->prefix);
 
-		struct pollfd *udp_pfd = pfds->pfds + i;
+		struct pollfd *udp_pfd = set->pfds + i;
 		udp_pfd->fd = conn_impl->udp_sock;
 		udp_pfd->events = POLLIN;
 		i++;
 
 		if (conn_impl->tcp_sock != INVALID_SOCKET) {
-			struct pollfd *tcp_pfd = pfds->pfds + i;
+			struct pollfd *tcp_pfd = set->pfds + i;
 			tcp_pfd->fd = conn_impl->tcp_sock;
 			if (conn_impl->tcp_state == TCP_STATE_CONNECTING) {
 				tcp_pfd->events = POLLOUT;
@@ -219,8 +210,16 @@ int conn_poll_prepare(conn_registry_t *registry, pfds_record_t *pfds, timestamp_
 		}
 	}
 
+	for (int j = 0; j < registry->agents_size; ++j) {
+		juice_agent_t *agent = registry->agents[j];
+		conn_impl_t *conn_impl = agent ? agent->conn_impl : NULL;
+		if (conn_impl && conn_impl->state == CONN_STATE_READY &&
+		    !turn_poll_set_add(set, agent, j, next_timestamp))
+			goto error;
+	}
+
 	mutex_unlock(&registry->mutex);
-	return size - 1;
+	return (int)set->size - 1;
 
 error:
 	mutex_unlock(&registry->mutex);
@@ -440,8 +439,13 @@ void conn_poll_change_tcp_state(juice_agent_t *agent, tcp_state_t state) {
 	}
 }
 
-int conn_poll_process(conn_registry_t *registry, pfds_record_t *pfds) {
-	struct pollfd *interrupt_pfd = pfds->pfds;
+static void conn_poll_turn_updated(juice_agent_t *agent) {
+	conn_impl_t *conn_impl = agent->conn_impl;
+	conn_impl->next_timestamp = current_timestamp();
+}
+
+int conn_poll_process(conn_registry_t *registry, turn_poll_set_t *set) {
+	struct pollfd *interrupt_pfd = set->pfds;
 	if (interrupt_pfd->revents & POLLIN) {
 #ifdef _WIN32
 		char dummy;
@@ -458,6 +462,7 @@ int conn_poll_process(conn_registry_t *registry, pfds_record_t *pfds) {
 	}
 
 	mutex_lock(&registry->mutex);
+	turn_poll_set_process(set, registry, NULL, conn_poll_turn_updated);
 
 	nfds_t i = 1;
 	for (int j = 0; j < registry->agents_size; ++j) {
@@ -469,10 +474,10 @@ int conn_poll_process(conn_registry_t *registry, pfds_record_t *pfds) {
 		if (!conn_impl || (conn_impl->state != CONN_STATE_NEW && conn_impl->state != CONN_STATE_READY))
 			continue;
 
-		if (i >= pfds->size)
+		if (i >= set->prefix)
 			break;
 
-		struct pollfd *udp_pfd = pfds->pfds + i;
+		struct pollfd *udp_pfd = set->pfds + i;
 		if (udp_pfd->fd != conn_impl->udp_sock)
 			break;
 
@@ -482,10 +487,10 @@ int conn_poll_process(conn_registry_t *registry, pfds_record_t *pfds) {
 		if (conn_impl->tcp_sock == INVALID_SOCKET)
 			continue;
 
-		if (i >= pfds->size)
+		if (i >= set->prefix)
 			break;
 
-		struct pollfd *tcp_pfd = pfds->pfds + i;
+		struct pollfd *tcp_pfd = set->pfds + i;
 		if (tcp_pfd->fd != conn_impl->tcp_sock)
 			break;
 
@@ -498,18 +503,16 @@ int conn_poll_process(conn_registry_t *registry, pfds_record_t *pfds) {
 }
 
 int conn_poll_run(conn_registry_t *registry) {
-	pfds_record_t pfds;
-	pfds.pfds = NULL;
-	pfds.size = 0;
+	turn_poll_set_t set = {0};
 	timestamp_t next_timestamp = 0;
 	int count;
-	while ((count = conn_poll_prepare(registry, &pfds, &next_timestamp)) > 0) {
+	while ((count = conn_poll_prepare(registry, &set, &next_timestamp)) > 0) {
 		timediff_t timediff = next_timestamp - current_timestamp();
 		if (timediff < 0)
 			timediff = 0;
 
 		JLOG_VERBOSE("Entering poll on %d sockets for %d ms", count, (int)timediff);
-		int ret = poll(pfds.pfds, pfds.size, (int)timediff);
+		int ret = poll(set.pfds, set.size, (int)timediff);
 		JLOG_VERBOSE("Leaving poll");
 		if (ret < 0) {
 #ifdef _WIN32
@@ -525,12 +528,12 @@ int conn_poll_run(conn_registry_t *registry) {
 			}
 		}
 
-		if (conn_poll_process(registry, &pfds) < 0)
+		if (conn_poll_process(registry, &set) < 0)
 			break;
 	}
 
 	JLOG_DEBUG("Leaving connections thread");
-	free(pfds.pfds);
+	turn_poll_set_cleanup(&set);
 	return 0;
 }
 
