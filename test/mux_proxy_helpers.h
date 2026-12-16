@@ -49,6 +49,7 @@ static void send_signed(int fd, uint16_t port, const char *client, uint16_t clie
 	request.msg_class = STUN_CLASS_REQUEST;
 	request.msg_method = STUN_METHOD_BINDING;
 	request.priority = 123456;
+	request.has_ice_controlling = true;
 	request.ice_controlling = 123456789;
 	memcpy(request.transaction_id, "firstrequest", STUN_TRANSACTION_ID_SIZE);
 	snprintf(request.credentials.username, sizeof(request.credentials.username), "host:peer");
