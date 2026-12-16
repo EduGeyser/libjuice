@@ -119,3 +119,72 @@ int test_remote_description_early_stun(void) {
 	juice_destroy(agent);
 	return ok ? 0 : -1;
 }
+
+typedef struct selected_pair_report {
+	unsigned int count;
+	char local[JUICE_MAX_CANDIDATE_SDP_STRING_LEN];
+	char remote[JUICE_MAX_CANDIDATE_SDP_STRING_LEN];
+} selected_pair_report_t;
+
+static void on_selected_pair(juice_agent_t *agent, const char *local, const char *remote,
+                             void *user_ptr) {
+	(void)agent;
+	selected_pair_report_t *report = user_ptr;
+	++report->count;
+	snprintf(report->local, sizeof(report->local), "%s", local);
+	snprintf(report->remote, sizeof(report->remote), "%s", remote);
+}
+
+int test_selected_local_candidate(void) {
+	selected_pair_report_t report = {0};
+	juice_config_t config = {.cb_selected_pair_changed = on_selected_pair, .user_ptr = &report};
+	juice_agent_t *agent = juice_create(&config);
+	if (!agent)
+		return -1;
+
+	const char local_sdp[] = "a=candidate:1 1 UDP 2122260223 192.0.2.1 5000 typ host";
+	const char remote_sdp[] = "a=ice-ufrag:peer\r\na=ice-pwd:012345678901234567890123456789\r\n"
+	                          "a=candidate:1 1 UDP 2122260223 192.0.2.2 5001 typ host\r\n";
+	ice_candidate_t candidate;
+	bool ok = ice_parse_candidate_sdp(local_sdp, &candidate) == 0 &&
+	          ice_add_candidate(&candidate, &agent->local) == 0 &&
+	          juice_set_remote_description(agent, remote_sdp) == JUICE_ERR_SUCCESS &&
+	          agent->entries_count == 1;
+
+	if (ok) {
+		// Process a check response before its local address is known, then one that supplies it.
+		agent->state = JUICE_STATE_CONNECTING;
+		agent_stun_entry_t *entry = agent->entries;
+		stun_message_t response = {.msg_class = STUN_CLASS_RESP_SUCCESS,
+		                           .msg_method = STUN_METHOD_BINDING};
+		char local[JUICE_MAX_CANDIDATE_SDP_STRING_LEN];
+		char remote[JUICE_MAX_CANDIDATE_SDP_STRING_LEN];
+		timestamp_t next;
+		ok = agent_process_stun_binding(agent, &response, entry, &entry->record, NULL,
+		                                INVALID_SOCKET) == 0 &&
+		     agent_bookkeeping(agent, &next) == 0 &&
+		     juice_get_selected_candidates(agent, local, sizeof(local), remote, sizeof(remote)) == 0 &&
+		     !local[0] && strstr(remote, " 192.0.2.2 5001 typ host") &&
+		     report.count == 1 && !report.local[0] && strcmp(report.remote, remote) == 0 &&
+		     juice_get_selected_addresses(agent, local, sizeof(local), NULL, 0) == JUICE_ERR_NOT_AVAIL;
+		if (!ok)
+			fprintf(stderr, "The unknown local candidate must be empty in the getter and callback\n");
+
+		response.mapped = candidate.resolved;
+		bool refined = agent_process_stun_binding(agent, &response, entry, &entry->record, NULL,
+		                                          INVALID_SOCKET) == 0 &&
+		               agent_bookkeeping(agent, &next) == 0 &&
+		               juice_get_selected_candidates(agent, local, sizeof(local), remote,
+		                                             sizeof(remote)) == 0 &&
+		               strstr(local, " 192.0.2.1 5000 typ host") &&
+		               report.count == 2 && strcmp(report.local, local) == 0 &&
+		               strcmp(report.remote, remote) == 0 &&
+		               agent_bookkeeping(agent, &next) == 0 && report.count == 2;
+		if (!refined)
+			fprintf(stderr, "The learned local candidate must be reported exactly once\n");
+		ok = ok && refined;
+	}
+
+	juice_destroy(agent);
+	return ok ? 0 : -1;
+}

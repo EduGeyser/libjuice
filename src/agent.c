@@ -958,9 +958,7 @@ static int selected_candidates(juice_agent_t *agent, ice_candidate_t *local, ice
 			agent_stun_entry_t *entry = atomic_load(&agent->selected_entry);
 			addr_record_t source;
 			socket_t socket = entry ? atomic_load(&entry->valid_socket) : INVALID_SOCKET;
-			if (socket == INVALID_SOCKET) {
-				*local = agent->local.candidates[0];
-			} else if (conn_mux_get_local_address(agent, socket, &source)) {
+			if (socket != INVALID_SOCKET && conn_mux_get_local_address(agent, socket, &source)) {
 				ice_candidate_t *host = ice_find_candidate_from_addr(&agent->local, &source,
 				                                                     ICE_CANDIDATE_TYPE_HOST);
 				if (host)
@@ -1217,6 +1215,33 @@ int agent_conn_tcp_state(juice_agent_t *agent, const addr_record_t *dst, tcp_sta
 	return -1;
 }
 
+static bool agent_validating_alternate_socket(const agent_stun_entry_t *entry) {
+	return entry->pair && entry->pair->nominated &&
+	       entry->pair->state == ICE_CANDIDATE_PAIR_STATE_SUCCEEDED &&
+	       entry->nomination_socket != INVALID_SOCKET;
+}
+
+static bool agent_keep_nominated_socket(juice_agent_t *agent, agent_stun_entry_t *entry) {
+	if (!agent_validating_alternate_socket(entry))
+		return false;
+
+	JLOG_DEBUG("Keeping the nominated socket after the alternate socket check failed");
+	entry->nomination_socket = INVALID_SOCKET;
+	entry->check_socket = INVALID_SOCKET;
+	entry->state = AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE;
+	agent_arm_keepalive(agent, entry);
+	return true;
+}
+
+#if !defined(JUICE_DISABLE_CONSENT_FRESHNESS) || !JUICE_DISABLE_CONSENT_FRESHNESS
+static bool agent_entry_checks_consent(const agent_stun_entry_t *entry) {
+	return entry->pair &&
+	       (entry->state == AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE ||
+	        (entry->state == AGENT_STUN_ENTRY_STATE_PENDING &&
+	         agent_validating_alternate_socket(entry)));
+}
+#endif
+
 int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 	JLOG_VERBOSE("Bookkeeping...");
 
@@ -1235,6 +1260,16 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 			agent_turn_connection_failed(agent, entry);
 			continue;
 		}
+
+#if !defined(JUICE_DISABLE_CONSENT_FRESHNESS) || !JUICE_DISABLE_CONSENT_FRESHNESS
+		if (agent_entry_checks_consent(entry) && entry->pair->consent_expiry <= now) {
+			JLOG_INFO("STUN entry %d: Consent expired for candidate pair", i);
+			entry->pair->state = ICE_CANDIDATE_PAIR_STATE_FAILED;
+			entry->state = AGENT_STUN_ENTRY_STATE_FAILED;
+			entry->next_transmission = 0;
+			continue;
+		}
+#endif
 
 		if (entry->state == AGENT_STUN_ENTRY_STATE_PENDING) { // STUN transmission or retransmission
 			if (entry->next_transmission > now)
@@ -1329,6 +1364,8 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 			}
 
 			// Failure sending or end of retransmissions
+			if (agent_keep_nominated_socket(agent, entry))
+				continue;
 			if (entry->turn && entry->turn->connection) {
 				JLOG_INFO("TURN allocation timed out or could not be sent");
 				agent_turn_connection_failed(agent, entry);
@@ -1364,19 +1401,6 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 		}
 		// STUN keepalives
 		else if (entry->state == AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE) {
-#if defined(JUICE_DISABLE_CONSENT_FRESHNESS) && JUICE_DISABLE_CONSENT_FRESHNESS
-			// No expiration
-#else
-			// Consent freshness expiration
-			if (entry->pair && entry->pair->consent_expiry <= now) {
-				JLOG_INFO("STUN entry %d: Consent expired for candidate pair", i);
-				entry->pair->state = ICE_CANDIDATE_PAIR_STATE_FAILED;
-				entry->state = AGENT_STUN_ENTRY_STATE_FAILED;
-				entry->next_transmission = 0;
-				continue;
-			}
-#endif
-
 			if (entry->next_transmission > now)
 				continue;
 
@@ -1544,7 +1568,7 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 			}
 
 			// Enable keepalive for the entry of the nominated pair
-			if (nominated_entry &&
+			if (nominated_entry && nominated_entry->nomination_socket == INVALID_SOCKET &&
 			    nominated_entry->state != AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE) {
 				nominated_entry->state = AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE;
 				agent_arm_keepalive(agent, nominated_entry);
@@ -1616,12 +1640,9 @@ schedule_entries:
 		if (entry->next_transmission && *next_timestamp > entry->next_transmission)
 			*next_timestamp = entry->next_transmission;
 
-#if defined(JUICE_DISABLE_CONSENT_FRESHNESS) && JUICE_DISABLE_CONSENT_FRESHNESS
-		// No expiration
-#else
-		if (entry->state == AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE && entry->pair &&
-		    *next_timestamp > entry->pair->consent_expiry)
-			*next_timestamp = selected_pair->consent_expiry;
+#if !defined(JUICE_DISABLE_CONSENT_FRESHNESS) || !JUICE_DISABLE_CONSENT_FRESHNESS
+		if (agent_entry_checks_consent(entry) && *next_timestamp > entry->pair->consent_expiry)
+			*next_timestamp = entry->pair->consent_expiry;
 #endif
 	}
 
@@ -1759,11 +1780,17 @@ int agent_dispatch_stun(juice_agent_t *agent, void *buf, size_t size, stun_messa
 			return -1;
 		if (stream_entry && entry != stream_entry)
 			return -1;
-		if (entry->type == AGENT_STUN_ENTRY_TYPE_CHECK && socket != INVALID_SOCKET &&
-		    (socket != entry->check_socket ||
-		     (entry->nomination_socket != INVALID_SOCKET && socket != entry->nomination_socket))) {
-			JLOG_DEBUG("Ignoring STUN response received on a different local socket");
-			return -1;
+		if (entry->type == AGENT_STUN_ENTRY_TYPE_CHECK) {
+			if (socket != INVALID_SOCKET && socket != entry->check_socket) {
+				JLOG_DEBUG("Ignoring STUN response received on a different local socket");
+				return -1;
+			}
+			if (entry->nomination_socket != INVALID_SOCKET &&
+			    (socket != entry->nomination_socket || entry->transaction_id_expired ||
+			     !addr_record_is_equal(src, &entry->record, true))) {
+				JLOG_DEBUG("Ignoring STUN response that does not match the nomination check");
+				return -1;
+			}
 		}
 		if (entry->type == AGENT_STUN_ENTRY_TYPE_SERVER &&
 		    (!addr_record_is_equal(src, &entry->record, true) || relayed ||
@@ -1891,8 +1918,8 @@ int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
 			return -1;
 		}
 		// One direct entry represents this remote across all shared sockets.
-		// Leave a nominated route in place when a later check arrives elsewhere.
-		if (msg->use_candidate && !pair->nominated) {
+		// Only a nomination can trigger a check on a different socket after selection.
+		if (msg->use_candidate) {
 			// RFC 8445 7.3.1.5. Updating the Nominated Flag:
 			// If the state of this pair is Succeeded, it means that the check previously sent by
 			// this pair produced a successful response and generated a valid pair. The agent sets
@@ -1906,12 +1933,14 @@ int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
 					entry->state = AGENT_STUN_ENTRY_STATE_PENDING;
 					agent_arm_transmission(agent, entry, STUN_PACING_TIME);
 				}
-			} else if (pair->state == ICE_CANDIDATE_PAIR_STATE_SUCCEEDED) {
-				JLOG_DEBUG("Got a nominated pair (controlled)");
-				pair->nominated = true;
-			} else if (!pair->nomination_requested) {
-				JLOG_DEBUG("Pair nomination requested (controlled)");
-				pair->nomination_requested = true;
+			} else if (!pair->nominated) {
+				if (pair->state == ICE_CANDIDATE_PAIR_STATE_SUCCEEDED) {
+					JLOG_DEBUG("Got a nominated pair (controlled)");
+					pair->nominated = true;
+				} else if (!pair->nomination_requested) {
+					JLOG_DEBUG("Pair nomination requested (controlled)");
+					pair->nomination_requested = true;
+				}
 			}
 		}
 		// Response
@@ -2033,6 +2062,7 @@ int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
 				JLOG_DEBUG("Got a nominated pair (%s)",
 				           agent->mode == AGENT_MODE_CONTROLLING ? "controlling" : "controlled");
 				pair->nominated = true;
+				entry->nomination_socket = INVALID_SOCKET;
 			}
 		} else if (entry->type == AGENT_STUN_ENTRY_TYPE_SERVER) {
 			agent_update_gathering_done(agent);
@@ -2077,7 +2107,7 @@ int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
 					           agent->mode == AGENT_MODE_CONTROLLING ? "controlling"
 					                                                 : "controlled");
 				}
-			} else {
+			} else if (!agent_keep_nominated_socket(agent, entry)) {
 				// 7.2.5.2.4. Unrecoverable STUN Response:
 				// If the Binding request generates a STUN error response that is unrecoverable
 				// [RFC5389], the ICE agent SHOULD set the candidate pair state to Failed.
@@ -2265,8 +2295,9 @@ int agent_send_stun_binding(juice_agent_t *agent, agent_stun_entry_t *entry, stu
 			ret = agent_relay_send(agent, entry->relay_entry, &entry->record, buffer, size, 0);
 
 		if (ret < 0) {
-			JLOG_WARN("STUN message send via relay failed");
-			return -1;
+			if (ret != -SEAGAIN && ret != -SEWOULDBLOCK)
+				JLOG_WARN("STUN message send via relay failed");
+			return ret;
 		}
 		return 0;
 	}
@@ -3112,9 +3143,14 @@ void agent_arm_transmission(juice_agent_t *agent, agent_stun_entry_t *entry, tim
 			entry->retransmissions = 0; // do not retransmit
 		} else {
 			entry->retransmission_timeout = MIN_STUN_RETRANSMISSION_TIMEOUT;
-			entry->retransmissions = entry->type == AGENT_STUN_ENTRY_TYPE_CHECK
-			                             ? MAX_STUN_CHECK_RETRANSMISSION_COUNT
-			                             : MAX_STUN_SERVER_RETRANSMISSION_COUNT;
+			if (agent_validating_alternate_socket(entry)) {
+				// Resume consent checks on the established socket promptly if the new one is silent.
+				entry->retransmissions = 2;
+			} else {
+				entry->retransmissions = entry->type == AGENT_STUN_ENTRY_TYPE_CHECK
+				                             ? MAX_STUN_CHECK_RETRANSMISSION_COUNT
+				                             : MAX_STUN_SERVER_RETRANSMISSION_COUNT;
+			}
 		}
 	}
 

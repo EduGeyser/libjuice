@@ -108,7 +108,10 @@ static int turn_connection_load_trust(SSL_CTX *ctx) {
 	// Packaged OpenSSL can have build-time paths that do not exist on the
 	// host running the ICE agent. Also load the platform's usual trust store.
 #ifdef _WIN32
-	HCERTSTORE roots = CertOpenSystemStoreA(0, "ROOT");
+	HCERTSTORE roots = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+	                               CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_OPEN_EXISTING_FLAG |
+	                                   CERT_STORE_READONLY_FLAG,
+	                               L"ROOT");
 	if (roots) {
 		X509_STORE *store = SSL_CTX_get_cert_store(ctx);
 		PCCERT_CONTEXT cert = NULL;

@@ -228,6 +228,50 @@ static int read_binding(int fd, struct sockaddr_in *sender, stun_message_t *mess
 	return 1;
 }
 
+static void await_binding_success_on(int fd, const struct sockaddr_in *destination,
+                                     const stun_message_t *request) {
+	for (int i = 0; i < 40; ++i) {
+		struct sockaddr_in sender;
+		stun_message_t message;
+		if (read_binding(fd, &sender, &message) && message.msg_class == STUN_CLASS_RESP_SUCCESS &&
+		    memcmp(message.transaction_id, request->transaction_id, STUN_TRANSACTION_ID_SIZE) == 0) {
+			assert(sender.sin_addr.s_addr == destination->sin_addr.s_addr);
+			return;
+		}
+	}
+	assert(!"No symmetric Binding response");
+}
+
+static void await_check_on(int fd, const struct sockaddr_in *destination, stun_message_t *check) {
+	for (int i = 0; i < 40; ++i) {
+		struct sockaddr_in sender;
+		if (read_binding(fd, &sender, check) && check->msg_class == STUN_CLASS_REQUEST &&
+		    sender.sin_addr.s_addr == destination->sin_addr.s_addr)
+			return;
+	}
+	assert(!"No Binding check from nominated socket");
+}
+
+static void assert_data_from(juice_agent_t *agent, int fd, const struct sockaddr_in *expected) {
+	assert(juice_send(agent, "data", 4) == 0);
+	for (int i = 0; i < 40; ++i) {
+		struct pollfd pfd = {.fd = fd, .events = POLLIN};
+		assert(poll(&pfd, 1, 50) >= 0);
+		if (!(pfd.revents & POLLIN))
+			continue;
+		struct sockaddr_in sender;
+		socklen_t length = sizeof(sender);
+		char bytes[512];
+		ssize_t size = recvfrom(fd, bytes, sizeof(bytes), 0, (struct sockaddr *)&sender, &length);
+		assert(size > 0);
+		if (size == 4 && memcmp(bytes, "data", 4) == 0) {
+			assert(sender.sin_addr.s_addr == expected->sin_addr.s_addr);
+			return;
+		}
+	}
+	assert(!"No application data received");
+}
+
 static void shared_endpoint_keeps_nominated_socket(bool nominate_another_socket) {
 	const char *second_address = getenv("JUICE_TEST_SECOND_LOCAL_ADDRESS");
 	if (!second_address) second_address = "127.0.0.2";
@@ -282,13 +326,8 @@ static void shared_endpoint_keeps_nominated_socket(bool nominate_another_socket)
 	memcpy(nomination.transaction_id, "nominate-one", STUN_TRANSACTION_ID_SIZE);
 	send_binding(fd, nominated, &nomination);
 	if (nominate_another_socket) {
-		bool checked_nomination = false;
-		for (int i = 0; i < 40 && !checked_nomination; ++i) {
-			if (!read_binding(fd, &sender, &check)) continue;
-			checked_nomination = check.msg_class == STUN_CLASS_REQUEST &&
-			                     sender.sin_addr.s_addr == nominated->sin_addr.s_addr;
-		}
-		assert(checked_nomination && juice_get_state(agent) != JUICE_STATE_COMPLETED);
+		await_check_on(fd, nominated, &check);
+		assert(juice_get_state(agent) != JUICE_STATE_COMPLETED);
 		memcpy(response.transaction_id, check.transaction_id, STUN_TRANSACTION_ID_SIZE);
 		memcpy(&response.mapped.addr, nominated, sizeof(*nominated));
 		send_binding(fd, nominated, &response);
@@ -300,25 +339,62 @@ static void shared_endpoint_keeps_nominated_socket(bool nominate_another_socket)
 	nomination.use_candidate = false;
 	memcpy(nomination.transaction_id, "other-socket", STUN_TRANSACTION_ID_SIZE);
 	send_binding(fd, alternate, &nomination);
-	bool answered = false;
-	for (int i = 0; i < 40 && !answered; ++i) {
-		if (!read_binding(fd, &sender, &check)) continue;
-		answered = check.msg_class == STUN_CLASS_RESP_SUCCESS &&
-		           memcmp(check.transaction_id, nomination.transaction_id, STUN_TRANSACTION_ID_SIZE) == 0;
-	}
-	assert(answered && sender.sin_addr.s_addr == alternate->sin_addr.s_addr);
+	await_binding_success_on(fd, alternate, &nomination);
 	char local[JUICE_MAX_ADDRESS_STRING_LEN];
 	assert(juice_get_selected_addresses(agent, local, sizeof(local), NULL, 0) == 0);
 	const char *nominated_address = nominate_another_socket ? "127.0.0.1" : second_address;
 	assert(strstr(local, nominated_address) == local);
 
-	assert(juice_send(agent, "data", 4) == 0);
-	struct pollfd pfd = {.fd = fd, .events = POLLIN};
-	assert(poll(&pfd, 1, 1000) == 1 && (pfd.revents & POLLIN));
-	char bytes[128];
-	socklen_t length = sizeof(sender);
-	assert(recvfrom(fd, bytes, sizeof(bytes), 0, (struct sockaddr *)&sender, &length) == 4);
-	assert(memcmp(bytes, "data", 4) == 0 && sender.sin_addr.s_addr == nominated->sin_addr.s_addr);
+	assert_data_from(agent, fd, nominated);
+
+	// A new nomination must be checked on its own socket before moving established traffic.
+	nomination.use_candidate = true;
+	memcpy(nomination.transaction_id, "nominate-two", STUN_TRANSACTION_ID_SIZE);
+	send_binding(fd, alternate, &nomination);
+	await_check_on(fd, alternate, &check);
+	assert(juice_get_state(agent) == JUICE_STATE_COMPLETED);
+	memcpy(response.transaction_id, check.transaction_id, STUN_TRANSACTION_ID_SIZE);
+	memcpy(&response.mapped.addr, alternate, sizeof(*alternate));
+
+	// A matching transaction on the old socket cannot verify the proposed route.
+	send_binding(fd, nominated, &response);
+	stun_message_t regular = nomination;
+	regular.use_candidate = false;
+	memcpy(regular.transaction_id, "other-check1", STUN_TRANSACTION_ID_SIZE);
+	send_binding(fd, nominated, &regular);
+	await_binding_success_on(fd, nominated, &regular);
+	assert_data_from(agent, fd, nominated);
+
+	// A failed check on the new socket leaves the old route active.
+	stun_message_t error = {.msg_class = STUN_CLASS_RESP_ERROR, .msg_method = STUN_METHOD_BINDING,
+	                        .error_code = 400};
+	memcpy(error.transaction_id, check.transaction_id, STUN_TRANSACTION_ID_SIZE);
+	send_binding(fd, alternate, &error);
+	memcpy(regular.transaction_id, "other-check2", STUN_TRANSACTION_ID_SIZE);
+	send_binding(fd, alternate, &regular);
+	await_binding_success_on(fd, alternate, &regular);
+	assert(juice_get_state(agent) == JUICE_STATE_COMPLETED);
+	assert_data_from(agent, fd, nominated);
+
+	// A fresh nomination succeeds after the alternate socket answers its own check.
+	memcpy(nomination.transaction_id, "nominate-new", STUN_TRANSACTION_ID_SIZE);
+	send_binding(fd, alternate, &nomination);
+	await_check_on(fd, alternate, &check);
+	assert(memcmp(response.transaction_id, check.transaction_id, STUN_TRANSACTION_ID_SIZE) != 0);
+	memcpy(response.transaction_id, check.transaction_id, STUN_TRANSACTION_ID_SIZE);
+	send_binding(fd, alternate, &response);
+	const char *alternate_address = nominate_another_socket ? second_address : "127.0.0.1";
+	char expected[JUICE_MAX_ADDRESS_STRING_LEN];
+	snprintf(expected, sizeof(expected), "%s:%hu", alternate_address, port);
+	for (int i = 0; i < 400; ++i) {
+		assert(juice_get_selected_addresses(agent, local, sizeof(local), NULL, 0) == 0);
+		if (strcmp(local, expected) == 0)
+			break;
+		usleep(5000);
+	}
+	assert(strcmp(local, expected) == 0);
+	assert(juice_get_state(agent) == JUICE_STATE_COMPLETED);
+	assert_data_from(agent, fd, alternate);
 
 	juice_destroy(agent);
 	assert(juice_mux_listen_pending(NULL, port, NULL, NULL, NULL) == 0);

@@ -14,6 +14,8 @@ int test_crc32(void);
 int test_base64(void);
 int test_stun(void);
 int test_remote_description_early_stun(void);
+int test_selected_local_candidate(void);
+int test_turn_binding_backpressure(void);
 int test_stun_monitoring(void);
 int test_connectivity(void);
 int test_thread(void);
@@ -73,6 +75,18 @@ int main(int argc, char **argv) {
 	printf("\nRunning early STUN / late remote SDP test...\n");
 	if (test_remote_description_early_stun()) {
 		fprintf(stderr, "Early STUN / late remote SDP test failed\n");
+		return -1;
+	}
+
+	printf("\nRunning selected local candidate test...\n");
+	if (test_selected_local_candidate()) {
+		fprintf(stderr, "Selected local candidate test failed\n");
+		return -1;
+	}
+
+	printf("\nRunning TURN binding backpressure test...\n");
+	if (test_turn_binding_backpressure()) {
+		fprintf(stderr, "TURN binding backpressure test failed\n");
 		return -1;
 	}
 
