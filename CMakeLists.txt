@@ -105,6 +105,13 @@ find_package(Threads REQUIRED)
 
 add_library(juice ${LIBJUICE_SOURCES})
 set_target_properties(juice PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR})
+if(BUILD_SHARED_LIBS)
+    # This fork extends the caller-allocated mux configuration and statistics structs.
+    set_target_properties(juice PROPERTIES OUTPUT_NAME juice-edugeyser SOVERSION 1)
+    if(WIN32)
+        set_target_properties(juice PROPERTIES RUNTIME_OUTPUT_NAME juice-edugeyser-1)
+    endif()
+endif()
 target_include_directories(juice PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
