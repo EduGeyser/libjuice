@@ -14,6 +14,7 @@
 #include "log.h"
 
 #include <assert.h>
+#include <stdio.h>
 #include <string.h>
 
 #define INITIAL_REGISTRY_SIZE 16
@@ -266,48 +267,190 @@ int conn_get_addrs(juice_agent_t *agent, addr_record_t *records, size_t size) {
 	return get_agent_mode_entry(agent)->get_addrs_func(agent, records, size);
 }
 
-int juice_mux_listen(const char *bind_address, int local_port, juice_cb_mux_incoming_t cb, void *user_ptr) {
-	conn_mode_entry_t *entry = &mode_entries[JUICE_CONCURRENCY_MODE_MUX];
-
-	if (!entry->mux_listen_func) {
-		JLOG_DEBUG("juice_mux_listen mux_listen_func is not implemented");
-		return -1;
-	}
-
-	if (!entry->get_registry_func) {
-		JLOG_DEBUG("juice_mux_listen get_registry_func is not implemented");
-		return -1;
-	}
-
+int juice_mux_listen(const char *address, int port, juice_cb_mux_incoming_t cb,
+                     void *user_ptr) {
+	if (port < 1 || port > 65535) return JUICE_ERR_INVALID;
+	conn_mode_entry_t *entry = get_mode_entry(JUICE_CONCURRENCY_MODE_MUX);
+	udp_socket_config_t config = {0};
+	config.bind_address = address;
+	config.port_begin = config.port_end = port;
 	mutex_lock(&entry->mutex);
-
-	udp_socket_config_t config;
-	config.bind_address = bind_address;
-	config.port_begin = config.port_end = local_port;
-
 	conn_registry_t *registry;
-
-	// locks the registry, creating it first if required
-	if(acquire_registry(entry, &config, &registry)) {
-		JLOG_DEBUG("juice_mux_listen acquiring registry failed");
+	if (acquire_registry(entry, &config, &registry)) {
 		mutex_unlock(&entry->mutex);
-		return -1;
+		return JUICE_ERR_FAILED;
 	}
+	int result = conn_mux_listen(registry, cb, user_ptr);
+	release_registry(entry, registry);
+	mutex_unlock(&entry->mutex);
+	return result;
+}
 
-	if (!registry) {
-		JLOG_DEBUG("juice_mux_listen registry not found after creating it");
+int juice_mux_set_proxy_protocol(const char *address, int port, const char *const *proxies,
+                                 size_t count) {
+	if (port < 1 || port > 65535 || (count && !proxies)) return JUICE_ERR_INVALID;
+	conn_mode_entry_t *entry = get_mode_entry(JUICE_CONCURRENCY_MODE_MUX);
+	udp_socket_config_t config = {0};
+	config.bind_address = address;
+	config.port_begin = config.port_end = port;
+	mutex_lock(&entry->mutex);
+	conn_registry_t *registry;
+	if (count) {
+		if (acquire_registry(entry, &config, &registry)) {
+			mutex_unlock(&entry->mutex);
+			return JUICE_ERR_FAILED;
+		}
+	} else if ((registry = entry->get_registry_func(&config))) {
+		mutex_lock(&registry->mutex);
+	} else {
+		// Nothing to clear, and clearing must not open the endpoint
 		mutex_unlock(&entry->mutex);
-		return -1;
+		return 0;
 	}
+	int result = conn_mux_set_proxy_protocol(registry, proxies, count);
+	release_registry(entry, registry);
+	mutex_unlock(&entry->mutex);
+	return result;
+}
 
-	if (entry->mux_listen_func(registry, cb, user_ptr)) {
-		JLOG_DEBUG("juice_mux_listen failed to call mux_listen_func for %s:%d", bind_address, local_port);
+int juice_mux_listen_pending(const char *address, int port,
+                            const juice_mux_pending_config_t *pending_config,
+                            juice_cb_mux_pending_t cb, void *user_ptr) {
+	if (port < 1 || port > 65535 || (pending_config &&
+	    (pending_config->max_pending > 4096 || pending_config->timeout_ms > 30000)))
+		return JUICE_ERR_INVALID;
+	conn_mode_entry_t *entry = get_mode_entry(JUICE_CONCURRENCY_MODE_MUX);
+	udp_socket_config_t config = {0};
+	config.bind_address = address;
+	config.port_begin = config.port_end = port;
+	mutex_lock(&entry->mutex);
+	conn_registry_t *registry;
+	int result;
+	if (cb) {
+		if (acquire_registry(entry, &config, &registry)) {
+			mutex_unlock(&entry->mutex);
+			return JUICE_ERR_FAILED;
+		}
+		result = conn_mux_listen_pending(registry, pending_config, cb, user_ptr);
 		release_registry(entry, registry);
 		mutex_unlock(&entry->mutex);
-		return -1;
+		return result;
 	}
-
+	registry = entry->get_registry_func(&config);
+	if (!registry) { mutex_unlock(&entry->mutex); return JUICE_ERR_NOT_AVAIL; }
+	mutex_lock(&registry->mutex);
+	result = conn_mux_begin_stop_pending(registry);
+	mutex_unlock(&registry->mutex);
+	mutex_unlock(&entry->mutex);
+	if (result != 0) return result;
+	// The closing listener pins the registry. Allow an in-flight callback to
+	// finish request operations that need the global entry lock before waiting.
+	conn_mux_wait_pending_callbacks(registry);
+	mutex_lock(&entry->mutex);
+	mutex_lock(&registry->mutex);
+	conn_mux_finish_stop_pending(registry);
 	release_registry(entry, registry);
 	mutex_unlock(&entry->mutex);
 	return 0;
+}
+
+// Locks an existing endpoint's registry; NULL leaves nothing locked.
+static conn_registry_t *lock_mux_registry(const char *address, int port) {
+	conn_mode_entry_t *entry = get_mode_entry(JUICE_CONCURRENCY_MODE_MUX);
+	udp_socket_config_t config = {0};
+	config.bind_address = address;
+	config.port_begin = config.port_end = port;
+	mutex_lock(&entry->mutex);
+	conn_registry_t *registry = entry->get_registry_func(&config);
+	if (!registry) { mutex_unlock(&entry->mutex); return NULL; }
+	mutex_lock(&registry->mutex);
+	return registry;
+}
+
+static void unlock_mux_registry(conn_registry_t *registry) {
+	mutex_unlock(&registry->mutex);
+	mutex_unlock(&get_mode_entry(JUICE_CONCURRENCY_MODE_MUX)->mutex);
+}
+
+static int mux_request_operation(const char *address, int port, uint64_t id,
+                                 const char *password, juice_agent_t *agent, int operation) {
+	if (!id || port < 1 || port > 65535) return JUICE_ERR_INVALID;
+	conn_registry_t *registry = lock_mux_registry(address, port);
+	if (!registry) return JUICE_ERR_NOT_AVAIL;
+	int result;
+	if (operation == 0) result = conn_mux_verify_request(registry, id, password);
+	else if (operation == 1) result = conn_mux_attach_request(registry, id, agent);
+	else result = conn_mux_reject_request(registry, id);
+	unlock_mux_registry(registry);
+	return result;
+}
+
+int juice_mux_verify_request(const char *address, int port, uint64_t id, const char *password) {
+	if (!password || strlen(password) < 22 || strlen(password) > 256) return JUICE_ERR_INVALID;
+	return mux_request_operation(address, port, id, password, NULL, 0);
+}
+
+int juice_mux_attach_request(const char *address, int port, uint64_t id, juice_agent_t *agent) {
+	if (!agent) return JUICE_ERR_INVALID;
+	return mux_request_operation(address, port, id, NULL, agent, 1);
+}
+
+int juice_mux_reject_request(const char *address, int port, uint64_t id) {
+	return mux_request_operation(address, port, id, NULL, NULL, 2);
+}
+
+// A numeric address only, and no AI_ADDRCONFIG, which refuses IPv6 on a host without it
+static int parse_numeric(const char *host, uint16_t port, addr_record_t *record) {
+	struct addrinfo hints;
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_DGRAM;
+	hints.ai_protocol = IPPROTO_UDP;
+	hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+	char service[8];
+	snprintf(service, sizeof(service), "%hu", port);
+	struct addrinfo *info = NULL;
+	if (getaddrinfo(host, service, &hints, &info) || !info)
+		return -1;
+	memset(record, 0, sizeof(*record));
+	memcpy(&record->addr, info->ai_addr, info->ai_addrlen);
+	record->len = (socklen_t)info->ai_addrlen;
+	record->socktype = SOCK_DGRAM;
+	freeaddrinfo(info);
+	return 0;
+}
+
+int juice_mux_get_proxy_relay(const char *address, int port, const char *client_address,
+                              uint16_t client_port, char *relay, size_t size) {
+	addr_record_t client;
+	if (!client_address || !relay || !size || port < 1 || port > 65535 || !client_port ||
+	    parse_numeric(client_address, client_port, &client))
+		return JUICE_ERR_INVALID;
+	// As a relay's header is read, so a v4-mapped client is its IPv4 flow
+	addr_unmap_inet6_v4mapped((struct sockaddr *)&client.addr, &client.len);
+	conn_registry_t *registry = lock_mux_registry(address, port);
+	if (!registry) return JUICE_ERR_NOT_AVAIL;
+	addr_record_t found;
+	int result = conn_mux_get_proxy_relay(registry, &client, &found);
+	unlock_mux_registry(registry);
+	if (result != 0) return result;
+	return addr_record_to_string(&found, relay, size) < 0 ? JUICE_ERR_FAILED : 0;
+}
+
+int juice_mux_get_stats(const char *address, int port, juice_mux_stats_t *stats) {
+	if (!stats || port < 1 || port > 65535) return JUICE_ERR_INVALID;
+	conn_registry_t *registry = lock_mux_registry(address, port);
+	if (!registry) return JUICE_ERR_NOT_AVAIL;
+	conn_mux_get_stats(registry, stats);
+	unlock_mux_registry(registry);
+	return 0;
+}
+
+int juice_mux_set_admission(const char *address, int port, const juice_mux_admission_t *admission) {
+	if (port < 1 || port > 65535) return JUICE_ERR_INVALID;
+	conn_registry_t *registry = lock_mux_registry(address, port);
+	if (!registry) return JUICE_ERR_NOT_AVAIL;
+	int result = conn_mux_set_admission(registry, admission);
+	unlock_mux_registry(registry);
+	return result;
 }

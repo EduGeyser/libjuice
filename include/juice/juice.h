@@ -52,6 +52,30 @@ extern "C" {
 
 typedef struct juice_agent juice_agent_t;
 
+typedef enum juice_stun_binding_state {
+	JUICE_STUN_BINDING_PENDING = 0,
+	JUICE_STUN_BINDING_SUCCEEDED,
+	JUICE_STUN_BINDING_FAILED
+} juice_stun_binding_state_t;
+
+/** Latest observation from one resolved STUN server, independent of ICE peers.
+ * Addresses are numeric, without a port. An empty mapped address and UINT64_MAX
+ * age mean no successful observation. Ages use the library's monotonic clock.
+ * A mapping is an observation, not proof of reachability or a NAT lease: callers
+ * decide how old an observation may be. Reading never refreshes its age.
+ */
+typedef struct juice_stun_binding {
+	char server_address[JUICE_MAX_ADDRESS_STRING_LEN];
+	uint16_t server_port;
+	char mapped_address[JUICE_MAX_ADDRESS_STRING_LEN];
+	uint16_t mapped_port;
+	juice_stun_binding_state_t state;
+	uint64_t successful_responses;
+	uint64_t failed_transactions;
+	uint64_t mapping_revision;
+	uint64_t last_success_age_ms;
+} juice_stun_binding_t;
+
 typedef enum juice_state {
 	JUICE_STATE_DISCONNECTED = 0,
 	JUICE_STATE_GATHERING,
@@ -66,6 +90,9 @@ typedef void (*juice_cb_candidate_t)(juice_agent_t *agent, const char *sdp, void
 typedef void (*juice_cb_gathering_done_t)(juice_agent_t *agent, void *user_ptr);
 typedef void (*juice_cb_recv_t)(juice_agent_t *agent, const char *data, size_t size,
                                 void *user_ptr);
+// local and remote are candidate lines, as juice_get_selected_candidates writes them
+typedef void (*juice_cb_selected_pair_changed_t)(juice_agent_t *agent, const char *local,
+                                                 const char *remote, void *user_ptr);
 
 typedef struct juice_mux_binding_request {
 	const char *local_ufrag;
@@ -76,6 +103,49 @@ typedef struct juice_mux_binding_request {
 } juice_mux_binding_request_t;
 
 typedef void (*juice_cb_mux_incoming_t)(const juice_mux_binding_request_t *info, void *user_ptr);
+
+typedef struct juice_mux_pending_request {
+	uint64_t request_id;
+	juice_mux_binding_request_t binding;
+} juice_mux_pending_request_t;
+
+typedef struct juice_mux_pending_config {
+	unsigned int max_pending; // 0 selects 256; maximum 4096
+	unsigned int timeout_ms;  // 0 selects 5000; maximum 30000
+} juice_mux_pending_config_t;
+
+typedef struct juice_mux_admission_key {
+	const char *ufrag_prefix; // 1 to 16 characters
+	const void *secret;       // HMAC-SHA256 key, 1 to 64 bytes
+	size_t secret_size;
+} juice_mux_admission_key_t;
+
+typedef struct juice_mux_admission {
+	const void *context; // HMAC input before the local ufrag, at most 1024 bytes
+	size_t context_size;
+	const juice_mux_admission_key_t *keys;
+	int keys_count; // at most 8
+} juice_mux_admission_t;
+
+/** Called once for a pending attempt, outside the UDP registry lock.
+ * Metadata is borrowed until the callback returns. Copy it to defer a decision.
+ * Keep callbacks short: enqueue application work and return. Request operations
+ * may be called here, but stopping this listener from its callback is invalid.
+ * Packet bytes remain native. Duplicate requests do not repeat the callback.
+ */
+typedef void (*juice_cb_mux_pending_t)(const juice_mux_pending_request_t *request,
+	                                  void *user_ptr);
+
+typedef struct juice_mux_stats {
+	uint64_t received; // Datagrams received from the socket
+	uint64_t rejected;
+	int agents;        // Currently registered agents
+	int mapped_tuples; // Currently authenticated source tuples
+	unsigned int pending;
+	uint64_t notifications;
+	uint64_t duplicates;
+} juice_mux_stats_t;
+
 
 typedef struct juice_turn_server {
 	const char *host;
@@ -116,12 +186,41 @@ typedef struct juice_config {
 
 	void *user_ptr;
 
+	/** Mux mode only. Behind a pending listener, new sources are admitted through
+	 * the listener by default. A direct agent is found by its local ICE ufrag
+	 * instead and can never be the target of juice_mux_attach_request.
+	 */
+	bool mux_direct;
+
+	/** Optional. Called each time ICE selects another candidate pair, including when the
+	 * controlling agent nominates a new one after the connection is up, from the thread that
+	 * runs the agent. juice_get_selected_candidates reports the same pair from then on.
+	 */
+	juice_cb_selected_pair_changed_t cb_selected_pair_changed;
+
 } juice_config_t;
 
 JUICE_EXPORT juice_agent_t *juice_create(const juice_config_t *config);
 JUICE_EXPORT void juice_destroy(juice_agent_t *agent);
 
 JUICE_EXPORT int juice_gather_candidates(juice_agent_t *agent);
+
+/** Opt in before gathering to persistent STUN-server monitoring. The default is
+ * false. Monitoring retries failed transactions and keeps server bindings warm
+ * even after ICE nomination. It uses the agent's actual UDP connection, including
+ * its shared MUX socket, and works without a remote description or ICE peer.
+ * Normal ICE candidate SDP remains a gathering history; use get_stun_binding for
+ * the current mapping. No refresh is performed by get_stun_binding itself.
+ */
+JUICE_EXPORT int juice_set_stun_monitoring(juice_agent_t *agent, bool enabled);
+
+/** Copy the observation for a zero-based resolved STUN-server index.
+ * Returns JUICE_ERR_NOT_AVAIL if the index has no resolved server (including
+ * before/during resolution or after resolution failure). Index ordering is
+ * stable for the lifetime of the agent; each IPv4/IPv6 server has its own entry.
+ */
+JUICE_EXPORT int juice_get_stun_binding(juice_agent_t *agent, unsigned int index,
+                                       juice_stun_binding_t *binding);
 JUICE_EXPORT int juice_get_local_description(juice_agent_t *agent, char *buffer, size_t size);
 JUICE_EXPORT int juice_set_remote_description(juice_agent_t *agent, const char *sdp);
 JUICE_EXPORT int juice_add_remote_candidate(juice_agent_t *agent, const char *sdp);
@@ -137,6 +236,58 @@ JUICE_EXPORT int juice_get_selected_addresses(juice_agent_t *agent, char *local,
 JUICE_EXPORT int juice_set_local_ice_attributes(juice_agent_t *agent, const char *ufrag, const char *pwd);
 JUICE_EXPORT const char *juice_state_to_string(juice_state_t state);
 JUICE_EXPORT int juice_mux_listen(const char *bind_address, int local_port, juice_cb_mux_incoming_t cb, void *user_ptr);
+/** One exclusive pending or legacy listener per endpoint. NULL config uses defaults.
+ * Stop with cb=NULL and the same address/port. Stop cancels unaccepted requests and
+ * waits for callbacks; attached agents retain their first packet and continue normally.
+ * Request IDs are process-unique and remain invalid after cancellation or stop.
+ */
+JUICE_EXPORT int juice_mux_listen_pending(const char *bind_address, int local_port,
+	const juice_mux_pending_config_t *config, juice_cb_mux_pending_t cb, void *user_ptr);
+/** Authenticate and claim the held request before constructing an agent.
+ * A failed integrity check discards the request. A second verification fails.
+ */
+JUICE_EXPORT int juice_mux_verify_request(const char *bind_address, int local_port,
+	uint64_t request_id, const char *local_pwd);
+/** Attach a configured, gathered mux agent and schedule the held first request.
+ * The agent must use this endpoint and match both username fragments and the
+ * verified password. Processing takes place on the mux thread, never inline.
+ */
+JUICE_EXPORT int juice_mux_attach_request(const char *bind_address, int local_port,
+	uint64_t request_id, juice_agent_t *agent);
+JUICE_EXPORT int juice_mux_reject_request(const char *bind_address, int local_port,
+	uint64_t request_id);
+JUICE_EXPORT int juice_mux_get_stats(const char *bind_address, int local_port,
+                                    juice_mux_stats_t *stats);
+/** Hold only requests whose integrity already verifies, with the password of a registered
+ * agent using the local ufrag, or with a key whose prefix starts it. A key's password is
+ * BASE64(HMAC-SHA256(secret, context || local ufrag)[0..24]). Other requests are dropped
+ * and counted as rejected. Secrets are copied. NULL holds every request again.
+ * Requires an active pending listener; stopping it clears the admission.
+ */
+JUICE_EXPORT int juice_mux_set_admission(const char *bind_address, int local_port,
+                                        const juice_mux_admission_t *admission);
+/** Reads a PROXY protocol v2 header from the listed relays, given as numeric addresses or CIDR
+ * ranges, and attributes their datagrams to the client address it declares. Replies to that
+ * client go back through its relay once a binding request the relay brought authenticates for
+ * the client's agent, so a relay must use one source port per client. A port routing one client
+ * only passes to another once the first one's agent fails or is destroyed. While set, only STUN
+ * server lookups leave straight: anything else to a destination no relay routes is dropped, ICE
+ * checks to signaled candidates and TURN included. A listed relay may omit the header after
+ * the first datagram of a flow; a header from anywhere else is dropped. Any other datagram outside
+ * a flow is dropped too, except STUN responses, as peers only come through relays. Keeps the
+ * endpoint open while set. A new list keeps the clients of relays it still lists, and a count of
+ * 0 clears it.
+ */
+JUICE_EXPORT int juice_mux_set_proxy_protocol(const char *bind_address, int local_port,
+                                             const char *const *proxies, size_t count);
+/** Writes the relay a client comes through, as "address:port" like juice_get_selected_addresses.
+ * The client is a numeric address and its port, as the relay's header declared them. Returns
+ * JUICE_ERR_NOT_AVAIL when no relay speaks for it, including when none are set.
+ */
+JUICE_EXPORT int juice_mux_get_proxy_relay(const char *bind_address, int local_port,
+                                          const char *client_address, uint16_t client_port,
+                                          char *relay, size_t size);
+
 JUICE_EXPORT int juice_set_ice_tcp_mode(juice_agent_t *agent, juice_ice_tcp_mode_t ice_tcp_mode);
 
 // ICE server
