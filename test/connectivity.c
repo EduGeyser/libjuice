@@ -37,6 +37,12 @@ static void on_gathering_done2(juice_agent_t *agent, void *user_ptr);
 static void on_recv1(juice_agent_t *agent, const char *data, size_t size, void *user_ptr);
 static void on_recv2(juice_agent_t *agent, const char *data, size_t size, void *user_ptr);
 
+static void on_selected_pair_changed1(juice_agent_t *agent, const char *local, const char *remote,
+                                      void *user_ptr);
+
+static char reported_local1[JUICE_MAX_CANDIDATE_SDP_STRING_LEN];
+static char reported_remote1[JUICE_MAX_CANDIDATE_SDP_STRING_LEN];
+
 int test_connectivity() {
 	juice_set_log_level(JUICE_LOG_LEVEL_DEBUG);
 
@@ -52,6 +58,7 @@ int test_connectivity() {
 	config1.cb_candidate = on_candidate1;
 	config1.cb_gathering_done = on_gathering_done1;
 	config1.cb_recv = on_recv1;
+	config1.cb_selected_pair_changed = on_selected_pair_changed1;
 	config1.user_ptr = NULL;
 
 	agent1 = juice_create(&config1);
@@ -118,6 +125,8 @@ int test_connectivity() {
 		if ((!strstr(local, "typ host") && !strstr(local, "typ prflx")) ||
 		    (!strstr(remote, "typ host") && !strstr(remote, "typ prflx")))
 			success = false; // local connection should be possible
+		if (strcmp(local, reported_local1) != 0 || strcmp(remote, reported_remote1) != 0)
+			success = false; // the last pair reported should be the selected one
 	}
 	if (success &=
 	    (juice_get_selected_candidates(agent2, local, JUICE_MAX_CANDIDATE_SDP_STRING_LEN, remote,
@@ -225,4 +234,12 @@ static void on_recv2(juice_agent_t *agent, const char *data, size_t size, void *
 	memcpy(buffer, data, size);
 	buffer[size] = '\0';
 	printf("Received 2: %s\n", buffer);
+}
+
+// Agent 1: on selected candidate pair changed
+static void on_selected_pair_changed1(juice_agent_t *agent, const char *local, const char *remote,
+                                      void *user_ptr) {
+	printf("Selected pair 1: %s -> %s\n", local, remote);
+	snprintf(reported_local1, JUICE_MAX_CANDIDATE_SDP_STRING_LEN, "%s", local);
+	snprintf(reported_remote1, JUICE_MAX_CANDIDATE_SDP_STRING_LEN, "%s", remote);
 }

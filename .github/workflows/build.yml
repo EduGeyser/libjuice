@@ -5,6 +5,16 @@ on:
     - master
   pull_request:
 jobs:
+  mux-regressions:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Configure isolated loopback regressions
+      run: cmake -B build -DNO_TESTS=ON -DPENDING_MUX_TESTS=ON -DENABLE_LOCALHOST_ADDRESS=ON -DWARNINGS_AS_ERRORS=ON
+    - name: Build
+      run: cmake --build build --parallel 2
+    - name: Test
+      run: ctest --test-dir build --output-on-failure
   build-linux:
     runs-on: ubuntu-latest
     steps:
@@ -40,4 +50,3 @@ jobs:
         nmake
     - name: test
       run: build/tests.exe
-

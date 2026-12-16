@@ -50,6 +50,7 @@ set(LIBJUICE_SOURCES
 	${CMAKE_CURRENT_SOURCE_DIR}/src/ice.c
 	${CMAKE_CURRENT_SOURCE_DIR}/src/juice.c
 	${CMAKE_CURRENT_SOURCE_DIR}/src/log.c
+	${CMAKE_CURRENT_SOURCE_DIR}/src/mux_proxy.c
 	${CMAKE_CURRENT_SOURCE_DIR}/src/random.c
 	${CMAKE_CURRENT_SOURCE_DIR}/src/server.c
 	${CMAKE_CURRENT_SOURCE_DIR}/src/stun.c
@@ -74,6 +75,7 @@ set(TESTS_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/test/stun-unhandled-no-host.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test/stun-unhandled-unhandle.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test/stun.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/stun_monitoring.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test/gathering.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test/remote-description.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test/connectivity.c
@@ -263,4 +265,37 @@ if(FUZZER)
 
 	set_target_properties(stun-fuzzer PROPERTIES OUTPUT_NAME fuzzer)
 	target_link_libraries(stun-fuzzer juice-static ${LIB_FUZZING_ENGINE})
+endif()
+
+option(PENDING_MUX_TESTS "Build isolated incoming ICE regression tests (Linux)" OFF)
+if(NOT NO_TESTS OR PENDING_MUX_TESTS)
+    enable_testing()
+    add_executable(ice-attribute-limits-test test/ice_attribute_limits.c)
+    target_link_libraries(ice-attribute-limits-test PRIVATE juice)
+    target_compile_options(ice-attribute-limits-test PRIVATE -UNDEBUG)
+    add_test(NAME ice-attribute-limits COMMAND ice-attribute-limits-test)
+endif()
+
+if(PENDING_MUX_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(mux-pending-bench EXCLUDE_FROM_ALL test/mux_pending_bench.c)
+    target_include_directories(mux-pending-bench PRIVATE src include/juice)
+    target_compile_definitions(mux-pending-bench PRIVATE BENCH_INDEXED_PENDING=1)
+    target_link_libraries(mux-pending-bench PRIVATE juice-static Threads::Threads)
+    foreach(test_name IN ITEMS mux_pending mux_pending_lifetime mux_authentication mux_direct mux_admission mux_proxy_protocol)
+        string(REPLACE "_" "-" target_name ${test_name})
+        add_executable(${target_name}-test test/${test_name}.c)
+        target_include_directories(${target_name}-test PRIVATE src include/juice)
+        target_link_libraries(${target_name}-test PRIVATE juice Threads::Threads)
+        target_compile_options(${target_name}-test PRIVATE -UNDEBUG)
+        add_test(NAME ${target_name} COMMAND ${target_name}-test)
+        set_tests_properties(${target_name} PROPERTIES TIMEOUT 15)
+    endforeach()
+    # Its own build of the library, with a route table small enough to fill
+    add_executable(mux-proxy-capacity-test test/mux_proxy_capacity.c ${LIBJUICE_SOURCES})
+    target_include_directories(mux-proxy-capacity-test PRIVATE src include include/juice)
+    target_compile_definitions(mux-proxy-capacity-test PRIVATE JUICE_STATIC MAX_FLOWS=4)
+    target_link_libraries(mux-proxy-capacity-test PRIVATE Threads::Threads)
+    target_compile_options(mux-proxy-capacity-test PRIVATE -UNDEBUG)
+    add_test(NAME mux-proxy-capacity COMMAND mux-proxy-capacity-test)
+    set_tests_properties(mux-proxy-capacity PROPERTIES TIMEOUT 15)
 endif()

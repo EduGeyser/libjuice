@@ -30,6 +30,20 @@ int conn_mux_send(juice_agent_t *agent, const addr_record_t *dst, const char *da
                         int ds);
 int conn_mux_get_addrs(juice_agent_t *agent, addr_record_t *records, size_t size);
 int conn_mux_listen(conn_registry_t *registry, juice_cb_mux_incoming_t cb, void *user_ptr);
+int conn_mux_listen_pending(conn_registry_t *registry, const juice_mux_pending_config_t *config,
+                           juice_cb_mux_pending_t cb, void *user_ptr);
+int conn_mux_begin_stop_pending(conn_registry_t *registry);
+void conn_mux_wait_pending_callbacks(conn_registry_t *registry);
+void conn_mux_finish_stop_pending(conn_registry_t *registry);
+int conn_mux_verify_request(conn_registry_t *registry, uint64_t id, const char *password);
+int conn_mux_attach_request(conn_registry_t *registry, uint64_t id, juice_agent_t *agent);
+int conn_mux_reject_request(conn_registry_t *registry, uint64_t id);
+void conn_mux_get_stats(conn_registry_t *registry, juice_mux_stats_t *stats);
+int conn_mux_set_admission(conn_registry_t *registry, const juice_mux_admission_t *admission);
+int conn_mux_set_proxy_protocol(conn_registry_t *registry, const char *const *proxies,
+                                size_t count);
+int conn_mux_get_proxy_relay(conn_registry_t *registry, const addr_record_t *client,
+                             addr_record_t *relay);
 conn_registry_t *conn_mux_get_registry(udp_socket_config_t *config);
 bool conn_mux_can_release_registry(conn_registry_t *registry);
 
